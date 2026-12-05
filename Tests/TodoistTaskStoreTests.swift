@@ -100,6 +100,7 @@ enum TodoistTaskStoreTests {
         tickAfterCreateUsesServerID(suite)
         disconnectClearsQueueAndKeepsUnsent(suite)
         approveFlow(suite)
+        refusedApprovalPostsNoComment(suite)
         addCarriesOwnerLabels(suite)
     }
 
@@ -609,6 +610,33 @@ enum TodoistTaskStoreTests {
     /// Approving flips the state locally, queues the labels and the
     /// comment, replays labels-before-comment, and leaves the task open
     /// for the agent to close.
+    /// A label change the server refuses for good takes its comment with it,
+    /// so the agent never reads "Approved" on a task still marked waiting.
+    static func refusedApprovalPostsNoComment(_ suite: TestSuite) {
+        TodoistStubURLProtocol.reset()
+        TodoistStubURLProtocol.enqueue { recorded in
+            switch (recorded.method, recorded.url.path) {
+            case ("GET", "/api/v1/projects"):
+                return json(200, ["results": [], "next_cursor": NSNull()])
+            case ("GET", "/api/v1/tasks/filter"):
+                return json(200, ["results": [taskJSON(id: "srv-r", content: "Refuse me",
+                                                       labels: ["owner:codex", "state:waiting"])],
+                                  "next_cursor": NSNull()])
+            case ("POST", "/api/v1/tasks/srv-r"):
+                return json(400, nil)
+            default:
+                return json(200, ["id": "x"])
+            }
+        }
+        let (store, _) = makeStore()
+        runAsync { await store.refresh() }
+        store.approve(id: "srv-r")
+        runAsync { await store.refresh() }
+        suite.expect(!TodoistStubURLProtocol.recorded.contains { $0.url.path == "/api/v1/comments" }
+                        && store.pendingCount == 0,
+                     "a refused label change drops its approval comment too")
+    }
+
     static func approveFlow(_ suite: TestSuite) {
         TodoistStubURLProtocol.reset()
         var online = true
@@ -678,6 +706,10 @@ enum TodoistTaskStoreTests {
                      && lastBody(at: "/api/v1/comments")?["content"] as? String
                      == TodoistTaskStore.approvalComment,
                      "the comment posts the approval note on the task")
+        suite.expect(TodoistStubURLProtocol.recorded.contains {
+                         $0.url.path == "/api/v1/comments" && $0.headers["X-Request-Id"] != nil
+                     },
+                     "the approval comment carries an X-Request-Id against doubles")
         suite.expect(store.syncState == .idle,
                      "a replayed approval leaves the state idle")
         suite.expect(store.tasks.contains(where: { $0.id == "srv-w" })

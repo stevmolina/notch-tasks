@@ -252,9 +252,11 @@ struct TodoistClient {
     /// `POST /comments` with the task and the text. The approval note
     /// lands on the task for the agent to read. Answers 200 with the
     /// created comment.
-    func addComment(taskID: String, content: String) async throws(TodoistError) {
+    func addComment(taskID: String, content: String,
+                    requestID: String? = nil) async throws(TodoistError) {
         _ = try await send(method: "POST", path: "comments",
-                           body: ["task_id": taskID, "content": content])
+                           body: ["task_id": taskID, "content": content],
+                           requestID: requestID)
     }
 
     // MARK: - Transport

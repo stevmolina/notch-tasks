@@ -135,6 +135,8 @@ enum TaskLineParserTests {
                      "a have prefix hints the capitalized agent")
         suite.expect(TaskLineParser.ownerHint(for: "ASK grok x") == "Grok",
                      "the hint matches case-insensitively")
+        suite.expect(TaskLineParser.ownerHint(for: "have claude, fix x") == "Claude",
+                     "punctuation after the agent still hints, like the parser")
         suite.expect(TaskLineParser.ownerHint(for: "have dinner") == nil,
                      "an unknown name hints nothing")
         suite.expect(TaskLineParser.ownerHint(for: "have") == nil

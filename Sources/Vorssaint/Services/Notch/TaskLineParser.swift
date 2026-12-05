@@ -265,8 +265,10 @@ enum TaskLineParser {
     static func ownerHint(for line: String) -> String? {
         let words = line.split(separator: " ", omittingEmptySubsequences: true)
         guard words.count >= 2 else { return nil }
-        let verb = words[0].lowercased()
-        let agent = words[1].lowercased()
+        // Same trimming as the parser, so "have claude, fix x" hints too.
+        let edges = CharacterSet.punctuationCharacters.union(.whitespaces)
+        let verb = words[0].lowercased().trimmingCharacters(in: edges)
+        let agent = words[1].lowercased().trimmingCharacters(in: edges)
         guard (verb == "have" || verb == "ask"),
               TaskAgentLabels.knownAgents.contains(String(agent))
         else { return nil }

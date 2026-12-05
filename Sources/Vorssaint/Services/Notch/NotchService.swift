@@ -4685,6 +4685,15 @@ final class NotchService: ObservableObject {
 
     private func bindEvents() {
         subscriptions.removeAll()
+        if modules.contains(.tasks) {
+            // A poll can bring a task that waits on Steven, or an approval can
+            // clear the last one: Tasks claims or frees the closed island.
+            NotchTasksModel.shared.objectWillChange.receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in
+                    self?.objectWillChange.send()
+                    self?.refreshPresentation()
+                }.store(in: &subscriptions)
+        }
         if modules.contains(.timer) {
             NotchTimerService.shared.$session.removeDuplicates().receive(on: DispatchQueue.main)
                 .sink { [weak self] _ in

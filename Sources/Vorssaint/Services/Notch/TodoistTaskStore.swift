@@ -133,7 +133,8 @@ final class TodoistTaskStore: TaskStore {
             // the labels op, and the comment posts once per approve.
             ops.removeAll { $0.kind == .updateLabels && $0.taskID == id }
             ops.append(PendingOp(kind: .updateLabels, taskID: id, labels: updated))
-            ops.append(PendingOp(kind: .comment, taskID: id, comment: Self.approvalComment))
+            ops.append(PendingOp(kind: .comment, taskID: id, requestID: UUID().uuidString,
+                                 comment: Self.approvalComment))
             saveQueueLocked()
             return true
         }
@@ -380,7 +381,8 @@ final class TodoistTaskStore: TaskStore {
                         dropOp(matching: op)
                         continue
                     }
-                    try await client.addComment(taskID: op.taskID, content: comment)
+                    try await client.addComment(taskID: op.taskID, content: comment,
+                                                requestID: op.requestID)
                     withLock {
                         if let index = ops.firstIndex(where: {
                             $0.kind == .comment && $0.taskID == op.taskID && $0.comment == comment
@@ -414,6 +416,10 @@ final class TodoistTaskStore: TaskStore {
     private func dropOp(matching op: PendingOp) {
         let remaining: Int = withLock {
             ops.removeAll { $0.taskID == op.taskID && $0.kind == op.kind }
+            if op.kind == .updateLabels {
+                // No "Approved" comment for a label change the server refused.
+                ops.removeAll { $0.taskID == op.taskID && $0.kind == .comment }
+            }
             if op.kind == .create {
                 items.removeAll { $0.id == op.taskID }
             } else if op.kind == .close {
