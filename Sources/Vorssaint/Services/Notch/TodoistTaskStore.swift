@@ -20,6 +20,8 @@ final class TodoistTaskStore: TaskStore {
         case error(String)
     }
 
+    /// The published copy of `items`, assigned only on the main thread
+    /// through `publish`, so SwiftUI never reads it while a sync writes.
     @Published private(set) var tasks: [TaskItem] = []
     @Published private(set) var syncState: SyncState = .idle
 
@@ -32,6 +34,9 @@ final class TodoistTaskStore: TaskStore {
         var taskID: String
         /// The create payload; nil for close/reopen.
         var draft: TodoistClient.Draft?
+        /// Sent as `X-Request-Id` so a create retried after a lost answer
+        /// is not made twice. Optional so older queue files still decode.
+        var requestID: String?
     }
 
     private struct PendingState: Codable {
@@ -45,6 +50,9 @@ final class TodoistTaskStore: TaskStore {
         var unconfirmedCreates: [String: Date] = [:]
         /// Project id to name, for the `#project` detail line and mapping.
         var projects: [String: String] = [:]
+        /// Temporary id to server id, so a tick on a row whose create just
+        /// landed still reaches the server id. Optional for older files.
+        var resolvedTempIDs: [String: String]?
     }
 
     private static let tempPrefix = "todoist-pending-"
@@ -56,7 +64,11 @@ final class TodoistTaskStore: TaskStore {
     private let cacheURL: URL?
     private let lock = NSLock()
 
+    /// The working list, guarded by `lock`.
+    private var items: [TaskItem] = []
     private var ops: [PendingOp] = []
+    private var resolvedTempIDs = [String: String]()
+    private var refreshAgain = false
     private var hiddenIDs = Set<String>()
     private var awaitingChecked = [String: Bool]()
     private var unconfirmedCreates = [String: Date]()
@@ -116,10 +128,12 @@ final class TodoistTaskStore: TaskStore {
         let item = TaskItem(id: Self.tempID(), title: title, due: due, dueHasTime: dueHasTime,
                             project: project, priority: priority, labels: labels)
         lock.lock()
-        tasks.append(item)
-        ops.append(PendingOp(kind: .create, taskID: item.id, draft: draft))
+        items.append(item)
+        ops.append(PendingOp(kind: .create, taskID: item.id, draft: draft,
+                             requestID: UUID().uuidString))
         saveQueueLocked()
         lock.unlock()
+        publishItems()
         publishSyncIfNeeded()
         if kickRefresh && autoSync {
             Task { await self.refresh() }
@@ -129,16 +143,15 @@ final class TodoistTaskStore: TaskStore {
 
     func complete(id: String) {
         lock.lock()
-        if let index = tasks.firstIndex(where: { $0.id == id }) {
-            tasks[index].completedAt = Date()
+        let id = resolvedLocked(id)
+        if let index = items.firstIndex(where: { $0.id == id }) {
+            items[index].completedAt = Date()
         }
         // Even a temporary id gets its close: the create replay rewrites
         // every queued id, so the close lands on the server id.
-        if !ops.contains(where: { $0.kind == .close && $0.taskID == id }) {
-            ops.append(PendingOp(kind: .close, taskID: id, draft: nil))
-            saveQueueLocked()
-        }
+        toggleLocked(id: id, add: .close, cancel: .reopen)
         lock.unlock()
+        publishItems()
         publishSyncIfNeeded()
         if autoSync {
             Task { await self.refresh() }
@@ -147,14 +160,13 @@ final class TodoistTaskStore: TaskStore {
 
     func reopen(id: String) {
         lock.lock()
-        if let index = tasks.firstIndex(where: { $0.id == id }) {
-            tasks[index].completedAt = nil
+        let id = resolvedLocked(id)
+        if let index = items.firstIndex(where: { $0.id == id }) {
+            items[index].completedAt = nil
         }
-        if !ops.contains(where: { $0.kind == .reopen && $0.taskID == id }) {
-            ops.append(PendingOp(kind: .reopen, taskID: id, draft: nil))
-            saveQueueLocked()
-        }
+        toggleLocked(id: id, add: .reopen, cancel: .close)
         lock.unlock()
+        publishItems()
         publishSyncIfNeeded()
         if autoSync {
             Task { await self.refresh() }
@@ -167,7 +179,8 @@ final class TodoistTaskStore: TaskStore {
     /// the replay cannot resurrect it.
     func delete(id: String) {
         lock.lock()
-        tasks.removeAll { $0.id == id }
+        let id = resolvedLocked(id)
+        items.removeAll { $0.id == id }
         if id.hasPrefix(Self.tempPrefix) {
             ops.removeAll { $0.taskID == id }
         } else {
@@ -175,6 +188,23 @@ final class TodoistTaskStore: TaskStore {
         }
         saveQueueLocked()
         lock.unlock()
+        publishItems()
+    }
+
+    /// A close cancels a still-queued reopen of the same task, and the other
+    /// way round: the server already holds the state the pair returns to.
+    /// Otherwise complete, reopen, complete would replay as close, reopen.
+    private func toggleLocked(id: String, add: PendingOp.Kind, cancel: PendingOp.Kind) {
+        if let index = ops.firstIndex(where: { $0.kind == cancel && $0.taskID == id }) {
+            ops.remove(at: index)
+        } else if !ops.contains(where: { $0.kind == add && $0.taskID == id }) {
+            ops.append(PendingOp(kind: add, taskID: id, draft: nil))
+        }
+        saveQueueLocked()
+    }
+
+    private func resolvedLocked(_ id: String) -> String {
+        resolvedTempIDs[id] ?? id
     }
 
     // MARK: - Sync
@@ -189,24 +219,37 @@ final class TodoistTaskStore: TaskStore {
     /// server's, merged over pending operations and local hides.
     func refresh() async {
         let admitted: Bool = withLock {
-            if refreshing { return false }
+            if refreshing {
+                // An edit made mid-refresh syncs right after, not 30 s later.
+                refreshAgain = true
+                return false
+            }
             if let until = rateLimitedUntil, until > Date() { return false }
             refreshing = true
             return true
         }
         guard admitted else { return }
-        defer { withLock { refreshing = false } }
+        await refreshOnce()
+        let again: Bool = withLock {
+            refreshing = false
+            defer { refreshAgain = false }
+            return refreshAgain
+        }
+        if again { await refresh() }
+    }
+
+    private func refreshOnce() async {
         publish { $0.syncState = .syncing }
         await replay()
         do {
             let projects = try await client.projects()
             let remote = try await client.tasks(filter: currentFilter())
-            let items = remote.filter { !$0.checked }.map { self.convert($0) }
+            let fetched = remote.filter { !$0.checked }.map { self.convert($0) }
             let remaining: Int = withLock {
                 projectNames = Dictionary(uniqueKeysWithValues: projects.map { ($0.id, $0.name) })
                 saveQueueLocked()
-                saveCacheLocked(items)
-                mergeLocked(server: items)
+                saveCacheLocked(fetched)
+                mergeLocked(server: fetched)
                 return ops.count
             }
             let snapshot = snapshot()
@@ -258,7 +301,7 @@ final class TodoistTaskStore: TaskStore {
                         dropOp(matching: op)
                         continue
                     }
-                    let created = try await client.create(draft)
+                    let created = try await client.create(draft, requestID: op.requestID)
                     withLock {
                         // Queued closes and reopens carry the temporary id;
                         // the rewrite moves them onto the server id.
@@ -269,6 +312,8 @@ final class TodoistTaskStore: TaskStore {
                         unconfirmedCreates[created.id] = Date()
                         saveQueueLocked()
                     }
+                    // Show the server id at once, so a tick on the row uses it.
+                    publishItems()
                 case .close:
                     try await client.close(id: op.taskID)
                     withLock {
@@ -288,6 +333,9 @@ final class TodoistTaskStore: TaskStore {
                 switch error {
                 case TodoistError.offline, TodoistError.unauthorized:
                     return
+                case TodoistError.server(let status) where status >= 500 || status == 408 || status < 0:
+                    // A passing server fault: keep the work and retry later.
+                    return
                 case TodoistError.rateLimited(let retryAfter):
                     withLock {
                         rateLimitedUntil = Date().addingTimeInterval(retryAfter ?? 60)
@@ -306,7 +354,7 @@ final class TodoistTaskStore: TaskStore {
         let remaining: Int = withLock {
             ops.removeAll { $0.taskID == op.taskID && $0.kind == op.kind }
             if op.kind == .create {
-                tasks.removeAll { $0.id == op.taskID }
+                items.removeAll { $0.id == op.taskID }
             } else if op.kind == .close {
                 hiddenIDs.insert(op.taskID)
             }
@@ -351,7 +399,7 @@ final class TodoistTaskStore: TaskStore {
             }
             kept.append(row)
         }
-        for row in tasks where serverByID[row.id] == nil {
+        for row in items where serverByID[row.id] == nil {
             if row.id.hasPrefix(Self.tempPrefix) {
                 if ops.contains(where: { $0.kind == .create && $0.taskID == row.id }) {
                     kept.append(row)
@@ -375,7 +423,7 @@ final class TodoistTaskStore: TaskStore {
             }
         }
         hiddenIDs = hiddenIDs.intersection(serverByID.keys)
-        tasks = kept
+        items = kept
     }
 
     // MARK: Conversion
@@ -476,6 +524,7 @@ final class TodoistTaskStore: TaskStore {
         awaitingChecked = state.awaitingChecked
         unconfirmedCreates = state.unconfirmedCreates
         projectNames = state.projects
+        resolvedTempIDs = state.resolvedTempIDs ?? [:]
     }
 
     private func saveQueueLocked() {
@@ -483,7 +532,8 @@ final class TodoistTaskStore: TaskStore {
         let state = PendingState(ops: ops, hiddenIDs: Array(hiddenIDs),
                                  awaitingChecked: awaitingChecked,
                                  unconfirmedCreates: unconfirmedCreates,
-                                 projects: projectNames)
+                                 projects: projectNames,
+                                 resolvedTempIDs: resolvedTempIDs.isEmpty ? nil : resolvedTempIDs)
         guard let data = try? JSONEncoder().encode(state) else { return }
         PrivateFileStore.createDirectory(at: queueURL.deletingLastPathComponent())
         PrivateFileStore.write(data, to: queueURL)
@@ -494,6 +544,7 @@ final class TodoistTaskStore: TaskStore {
               let data = try? Data(contentsOf: cacheURL),
               let items = try? JSONDecoder().decode([TaskItem].self, from: data)
         else { return }
+        self.items = items
         tasks = items
     }
 
@@ -517,7 +568,7 @@ final class TodoistTaskStore: TaskStore {
     private func snapshot() -> [TaskItem] {
         lock.lock()
         defer { lock.unlock() }
-        return tasks
+        return items
     }
 
     /// Every `@Published` write goes through here: the store is driven from
@@ -533,9 +584,12 @@ final class TodoistTaskStore: TaskStore {
     }
 
     private func rewriteTempLocked(tempID: String, serverID: String) {
-        if let index = tasks.firstIndex(where: { $0.id == tempID }) {
-            tasks[index].id = serverID
+        if let index = items.firstIndex(where: { $0.id == tempID }) {
+            items[index].id = serverID
         }
+        resolvedTempIDs[tempID] = serverID
+        // Bounded: only ids from the last few creates can still be on screen.
+        if resolvedTempIDs.count > 64 { resolvedTempIDs = [tempID: serverID] }
         for index in ops.indices where ops[index].taskID == tempID {
             ops[index].taskID = serverID
         }
@@ -548,6 +602,32 @@ final class TodoistTaskStore: TaskStore {
         if hiddenIDs.remove(tempID) != nil {
             hiddenIDs.insert(serverID)
         }
+    }
+
+    private func publishItems() {
+        let current = snapshot()
+        publish { $0.tasks = current }
+    }
+
+    /// Forgets this account's queue and cache, for a disconnect. Returns the
+    /// tasks that never reached Todoist, so the caller can keep them locally.
+    func resetForDisconnect() -> [TaskItem] {
+        let unsent: [TaskItem] = withLock {
+            let pending = Set(ops.filter { $0.kind == .create }.map(\.taskID))
+            let rows = items.filter { pending.contains($0.id) && !$0.isCompleted }
+            ops.removeAll()
+            items.removeAll()
+            hiddenIDs.removeAll()
+            awaitingChecked.removeAll()
+            unconfirmedCreates.removeAll()
+            resolvedTempIDs.removeAll()
+            for url in [queueURL, cacheURL].compactMap({ $0 }) {
+                try? FileManager.default.removeItem(at: url)
+            }
+            return rows
+        }
+        publishItems()
+        return unsent
     }
 
     private func publishSyncIfNeeded() {

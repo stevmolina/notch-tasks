@@ -210,15 +210,17 @@ struct TodoistClient {
         let dueDatetime: String?
     }
 
-    /// `POST /tasks`. Answers 200 with the created task.
-    func create(_ draft: Draft) async throws(TodoistError) -> Task {
+    /// `POST /tasks`. Answers 200 with the created task. `requestID` goes
+    /// out as `X-Request-Id`, so a retry after a lost answer is not doubled.
+    func create(_ draft: Draft, requestID: String? = nil) async throws(TodoistError) -> Task {
         var body: [String: Any] = ["content": draft.content,
                                    "labels": draft.labels,
                                    "priority": draft.priority]
         if let projectID = draft.projectID { body["project_id"] = projectID }
         if let dueDate = draft.dueDate { body["due_date"] = dueDate }
         if let dueDatetime = draft.dueDatetime { body["due_datetime"] = dueDatetime }
-        let data = try await send(method: "POST", path: "tasks", body: body)
+        let data = try await send(method: "POST", path: "tasks", body: body,
+                                  requestID: requestID)
         guard let decoded = try? JSONDecoder().decode(FailableTask.self, from: data),
               let task = decoded.task
         else { throw TodoistError.decoding }
@@ -238,7 +240,8 @@ struct TodoistClient {
     // MARK: - Transport
 
     private func request(method: String, path: String, query: [URLQueryItem] = [],
-                         body: [String: Any]? = nil) throws(TodoistError) -> URLRequest {
+                         body: [String: Any]? = nil,
+                         requestID: String? = nil) throws(TodoistError) -> URLRequest {
         guard let token = token(), !token.isEmpty else { throw TodoistError.unauthorized }
         var components = URLComponents(url: baseURL.appendingPathComponent(path),
                                        resolvingAgainstBaseURL: false)
@@ -248,6 +251,7 @@ struct TodoistClient {
         request.httpMethod = method
         // The token travels only in this header, never in logs or bodies.
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        if let requestID { request.setValue(requestID, forHTTPHeaderField: "X-Request-Id") }
         if let body {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = try? JSONSerialization.data(withJSONObject: body)
@@ -264,8 +268,10 @@ struct TodoistClient {
     }
 
     private func send(method: String, path: String, query: [URLQueryItem] = [],
-                      body: [String: Any]? = nil) async throws(TodoistError) -> Data {
-        let request = try request(method: method, path: path, query: query, body: body)
+                      body: [String: Any]? = nil,
+                      requestID: String? = nil) async throws(TodoistError) -> Data {
+        let request = try request(method: method, path: path, query: query, body: body,
+                                  requestID: requestID)
         let (data, response): (Data, URLResponse)
         do {
             (data, response) = try await session.data(for: request)

@@ -103,6 +103,11 @@ final class NotchTasksModel: ObservableObject {
 
     func disconnect() {
         TodoistTokenStore.delete(service: tokenService)
+        // The queue and cache belong to this account: clear them, so a later
+        // connect (maybe another account) never replays them. Tasks that never
+        // reached Todoist go back to the local list instead of vanishing.
+        let unsent = todoist?.resetForDisconnect() ?? []
+        local.restore(unsent)
         onMain {
             self.tokenPresent = false
             self.todoist = nil

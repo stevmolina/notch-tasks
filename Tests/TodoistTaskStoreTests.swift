@@ -94,6 +94,108 @@ enum TodoistTaskStoreTests {
         rateLimitBackoff(suite)
         backupKeys(suite)
         modelConnectAndDisconnect(suite)
+        serverFaultKeepsWork(suite)
+        toggleCancelsOppositeOp(suite)
+        tickAfterCreateUsesServerID(suite)
+        disconnectClearsQueueAndKeepsUnsent(suite)
+    }
+
+    /// A 503 is a passing fault: the queued create stays, its row stays,
+    /// and the next refresh sends it with the same request id.
+    static func serverFaultKeepsWork(_ suite: TestSuite) {
+        TodoistStubURLProtocol.reset()
+        var down = true
+        TodoistStubURLProtocol.enqueue { recorded in
+            switch (recorded.method, recorded.url.path) {
+            case ("POST", "/api/v1/tasks"):
+                if down { return json(503, nil) }
+                return json(200, taskJSON(id: "srv-503", content: "Keep me"))
+            case ("GET", "/api/v1/projects"):
+                return json(200, ["results": [], "next_cursor": NSNull()])
+            case ("GET", "/api/v1/tasks/filter"):
+                return json(200, ["results": [], "next_cursor": NSNull()])
+            default:
+                return json(404, nil)
+            }
+        }
+        let (store, _) = makeStore()
+        store.add(parsed("Keep me"))
+        runAsync { await store.refresh() }
+        suite.expect(store.pendingCount == 1 && store.tasks.count == 1,
+                     "a 503 keeps the queued create and its row")
+        down = false
+        runAsync { await store.refresh() }
+        let creates = TodoistStubURLProtocol.recorded.filter {
+            $0.method == "POST" && $0.url.path == "/api/v1/tasks"
+        }
+        let ids = Set(creates.compactMap { $0.headers["X-Request-Id"] })
+        suite.expect(creates.count == 2 && ids.count == 1,
+                     "the retried create carries the same X-Request-Id")
+        suite.expect(store.pendingCount == 0, "the create lands once the server is back")
+    }
+
+    /// Complete, reopen, complete leaves one close queued, not close then reopen.
+    static func toggleCancelsOppositeOp(_ suite: TestSuite) {
+        TodoistStubURLProtocol.reset()
+        TodoistStubURLProtocol.enqueue { _ in throw URLError(.notConnectedToInternet) }
+        let (store, _) = makeStore()
+        store.complete(id: "srv-t")
+        store.reopen(id: "srv-t")
+        suite.expect(store.pendingCount == 0,
+                     "a reopen cancels a close that never left")
+        store.complete(id: "srv-t")
+        store.reopen(id: "srv-t")
+        store.complete(id: "srv-t")
+        suite.expect(store.pendingCount == 1,
+                     "complete, reopen, complete queues a single close")
+    }
+
+    /// A row ticked by its temporary id after its create landed still
+    /// closes the server task.
+    static func tickAfterCreateUsesServerID(_ suite: TestSuite) {
+        TodoistStubURLProtocol.reset()
+        TodoistStubURLProtocol.enqueue { recorded in
+            switch (recorded.method, recorded.url.path) {
+            case ("POST", "/api/v1/tasks"):
+                return json(200, taskJSON(id: "srv-77", content: "Tick me"))
+            case ("POST", "/api/v1/tasks/srv-77/close"):
+                return json(204, nil)
+            case ("GET", "/api/v1/projects"):
+                return json(200, ["results": [], "next_cursor": NSNull()])
+            case ("GET", "/api/v1/tasks/filter"):
+                return json(200, ["results": [], "next_cursor": NSNull()])
+            default:
+                return json(404, nil)
+            }
+        }
+        let (store, _) = makeStore()
+        let item = store.add(parsed("Tick me"))
+        runAsync { await store.refresh() }
+        store.complete(id: item.id)
+        runAsync { await store.refresh() }
+        let paths = TodoistStubURLProtocol.recorded.map { $0.method + " " + $0.url.path }
+        suite.expect(paths.contains("POST /api/v1/tasks/srv-77/close"),
+                     "a tick on the temporary id closes the server id")
+        suite.expect(!paths.contains { $0.contains("todoist-pending-") },
+                     "no request ever carries a temporary id")
+    }
+
+    /// Disconnect drops the account's queue and cache files and hands back
+    /// the tasks that never reached Todoist.
+    static func disconnectClearsQueueAndKeepsUnsent(_ suite: TestSuite) {
+        TodoistStubURLProtocol.reset()
+        TodoistStubURLProtocol.enqueue { _ in throw URLError(.notConnectedToInternet) }
+        let directory = tempDir()
+        let (store, _) = makeStore(directory: directory)
+        store.add(parsed("Never sent"))
+        store.complete(id: "srv-old")
+        let unsent = store.resetForDisconnect()
+        suite.expect(unsent.map(\.title) == ["Never sent"],
+                     "disconnect returns the unsent creates")
+        let queue = directory.appendingPathComponent("todoist-queue.json")
+        suite.expect(!FileManager.default.fileExists(atPath: queue.path)
+                        && store.pendingCount == 0 && store.tasks.isEmpty,
+                     "disconnect clears the queue, the cache and the list")
     }
 
     /// Connecting validates the token, stores it, moves open local tasks
