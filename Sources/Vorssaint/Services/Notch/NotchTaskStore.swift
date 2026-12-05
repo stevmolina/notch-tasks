@@ -44,6 +44,9 @@ protocol TaskStore: AnyObject, ObservableObject {
     func complete(id: String)
     func reopen(id: String)
     func delete(id: String)
+    /// Approves a task waiting on Steven: `state:waiting` becomes
+    /// `state:done`. The Todoist store also posts an approval comment.
+    func approve(id: String)
 }
 
 /// The tasks on this Mac, as JSON in the app's Application Support
@@ -77,13 +80,22 @@ final class LocalTaskStore: TaskStore {
 
     @discardableResult
     func add(_ parsed: ParsedTaskLine) -> TaskItem {
+        let labels = parsed.owner.map(TaskAgentLabels.workingLabels(owner:)) ?? []
         let item = TaskItem(title: parsed.title, due: parsed.due, dueHasTime: parsed.dueHasTime,
-                            project: parsed.project, priority: parsed.priority)
+                            project: parsed.project, priority: parsed.priority, labels: labels)
         lock.lock()
         tasks.append(item)
         saveLocked()
         lock.unlock()
         return item
+    }
+
+    /// Approves a task waiting on Steven locally: `state:waiting` becomes
+    /// `state:done`, every other label untouched.
+    func approve(id: String) {
+        mutate(id: id) {
+            $0.labels = TaskAgentLabels.replacingState(in: $0.labels, with: .done)
+        }
     }
 
     func complete(id: String) {
@@ -194,6 +206,36 @@ enum NotchTaskSupport {
         }
         return [(.overdue, ordered(overdue)), (.today, ordered(today)),
                 (.later, ordered(later)), (.noDate, noDate)].filter { !$0.1.isEmpty }
+    }
+
+    /// Open tasks waiting on Steven: owned with `state:waiting`, earliest
+    /// due first, like the groups below.
+    static func waiting(tasks: [TaskItem]) -> [TaskItem] {
+        tasks.filter { $0.isWaitingOnUser && !$0.isCompleted }
+            .sorted {
+                if $0.due != $1.due { return ($0.due ?? .distantFuture) < ($1.due ?? .distantFuture) }
+                if $0.priority != $1.priority { return $0.priority < $1.priority }
+                return $0.createdAt < $1.createdAt
+            }
+    }
+
+    /// The quiet line under the band: owned tasks the agents are working
+    /// on right now.
+    static func agentWorkingCount(tasks: [TaskItem]) -> Int {
+        tasks.filter { $0.isAgentWorking && !$0.isCompleted }.count
+    }
+
+    /// The main list hides agent business: owned tasks that are working
+    /// or waiting on Steven. Waiting shows in the band instead; working
+    /// is the agents' until they hand it back.
+    static func mainList(tasks: [TaskItem]) -> [TaskItem] {
+        tasks.filter { !($0.isAgentWorking || $0.isWaitingOnUser) }
+    }
+
+    /// The closed island's count: only what waits on Steven. While no
+    /// task waits, Tasks claims no closed-island activity at all.
+    static func waitingCount(tasks: [TaskItem]) -> Int {
+        waiting(tasks: tasks).count
     }
 
     static func isEnabled(in defaults: UserDefaults = .standard) -> Bool {

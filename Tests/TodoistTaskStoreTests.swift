@@ -74,9 +74,10 @@ enum TodoistTaskStoreTests {
     }
 
     static func taskJSON(id: String, content: String, projectID: String? = nil,
-                         priority: Int = 1, due: [String: Any]? = nil) -> [String: Any] {
+                         priority: Int = 1, labels: [String] = [],
+                         due: [String: Any]? = nil) -> [String: Any] {
         var task: [String: Any] = ["id": id, "content": content, "priority": priority,
-                                   "checked": false, "labels": [],
+                                   "checked": false, "labels": labels,
                                    "added_at": "2026-12-02T10:00:00Z"]
         if let projectID { task["project_id"] = projectID }
         if let due { task["due"] = due }
@@ -98,6 +99,9 @@ enum TodoistTaskStoreTests {
         toggleCancelsOppositeOp(suite)
         tickAfterCreateUsesServerID(suite)
         disconnectClearsQueueAndKeepsUnsent(suite)
+        approveFlow(suite)
+        refusedApprovalPostsNoComment(suite)
+        addCarriesOwnerLabels(suite)
     }
 
     /// A 503 is a passing fault: the queued create stays, its row stays,
@@ -601,6 +605,155 @@ enum TodoistTaskStoreTests {
         runAsync { await store.refresh() }
         suite.expect(TodoistStubURLProtocol.recorded.count == count,
                      "the store backs off instead of retrying through Retry-After")
+    }
+
+    /// Approving flips the state locally, queues the labels and the
+    /// comment, replays labels-before-comment, and leaves the task open
+    /// for the agent to close.
+    /// A label change the server refuses for good takes its comment with it,
+    /// so the agent never reads "Approved" on a task still marked waiting.
+    static func refusedApprovalPostsNoComment(_ suite: TestSuite) {
+        TodoistStubURLProtocol.reset()
+        TodoistStubURLProtocol.enqueue { recorded in
+            switch (recorded.method, recorded.url.path) {
+            case ("GET", "/api/v1/projects"):
+                return json(200, ["results": [], "next_cursor": NSNull()])
+            case ("GET", "/api/v1/tasks/filter"):
+                return json(200, ["results": [taskJSON(id: "srv-r", content: "Refuse me",
+                                                       labels: ["owner:codex", "state:waiting"])],
+                                  "next_cursor": NSNull()])
+            case ("POST", "/api/v1/tasks/srv-r"):
+                return json(400, nil)
+            default:
+                return json(200, ["id": "x"])
+            }
+        }
+        let (store, _) = makeStore()
+        runAsync { await store.refresh() }
+        store.approve(id: "srv-r")
+        runAsync { await store.refresh() }
+        suite.expect(!TodoistStubURLProtocol.recorded.contains { $0.url.path == "/api/v1/comments" }
+                        && store.pendingCount == 0,
+                     "a refused label change drops its approval comment too")
+    }
+
+    static func approveFlow(_ suite: TestSuite) {
+        TodoistStubURLProtocol.reset()
+        var online = true
+        var serverLabels = ["owner:claude", "state:waiting"]
+        TodoistStubURLProtocol.enqueue { recorded in
+            guard online else { throw URLError(.notConnectedToInternet) }
+            switch (recorded.method, recorded.url.path) {
+            case ("GET", "/api/v1/projects"):
+                return json(200, ["results": [], "next_cursor": NSNull()])
+            case ("GET", "/api/v1/tasks/filter"):
+                return json(200, ["results": [taskJSON(id: "srv-w", content: "Review the API",
+                                                       labels: serverLabels)],
+                                             "next_cursor": NSNull()])
+            case ("POST", "/api/v1/tasks/srv-w"):
+                let posted = recorded.body.flatMap {
+                    try? JSONSerialization.jsonObject(with: $0) as? [String: Any]
+                }
+                serverLabels = posted?["labels"] as? [String] ?? serverLabels
+                return json(200, taskJSON(id: "srv-w", content: "Review the API",
+                                          labels: serverLabels))
+            case ("POST", "/api/v1/comments"):
+                return json(200, ["id": "comment-1"])
+            default:
+                return json(404, nil)
+            }
+        }
+        let (store, _) = makeStore()
+        runAsync { await store.refresh() }
+        waitUntil { store.tasks.contains(where: { $0.id == "srv-w" }) }
+        suite.expect(store.tasks.first?.isWaitingOnUser == true,
+                     "a waiting task arrives from the server with its labels")
+        store.approve(id: "srv-w")
+        suite.expect(store.tasks.first?.agentState == .done,
+                     "approving flips the state locally right away")
+        suite.expect(store.pendingCount == 2,
+                     "approving queues the label update and the comment")
+        // The queue holds while offline and replays in order online.
+        online = false
+        runAsync { await store.refresh() }
+        waitUntil { store.syncState == .offline(pending: 2) }
+        suite.expect(store.tasks.first?.agentState == .done
+                     && store.syncState == .offline(pending: 2),
+                     "offline work waits with the optimistic labels kept")
+        online = true
+        runAsync { await store.refresh() }
+        waitUntil { store.pendingCount == 0 }
+        let paths = TodoistStubURLProtocol.recorded.map { $0.method + " " + $0.url.path }
+        func order(of first: String, before second: String) -> Bool {
+            guard let a = paths.firstIndex(of: first),
+                  let b = paths.firstIndex(of: second) else { return false }
+            return a < b
+        }
+        suite.expect(order(of: "POST /api/v1/tasks/srv-w",
+                           before: "POST /api/v1/comments"),
+                     "the queue replays the labels before the comment")
+        func lastBody(at path: String) -> [String: Any]? {
+            TodoistStubURLProtocol.recorded
+                .filter { $0.method == "POST" && $0.url.path == path }
+                .compactMap(\.body).compactMap {
+                    try? JSONSerialization.jsonObject(with: $0) as? [String: Any]
+                }.last
+        }
+        suite.expect(lastBody(at: "/api/v1/tasks/srv-w")?["labels"] as? [String]
+                     == ["owner:claude", "state:done"],
+                     "the label update posts waiting swapped for done")
+        suite.expect(lastBody(at: "/api/v1/comments")?["task_id"] as? String == "srv-w"
+                     && lastBody(at: "/api/v1/comments")?["content"] as? String
+                     == TodoistTaskStore.approvalComment,
+                     "the comment posts the approval note on the task")
+        suite.expect(TodoistStubURLProtocol.recorded.contains {
+                         $0.url.path == "/api/v1/comments" && $0.headers["X-Request-Id"] != nil
+                     },
+                     "the approval comment carries an X-Request-Id against doubles")
+        suite.expect(store.syncState == .idle,
+                     "a replayed approval leaves the state idle")
+        suite.expect(store.tasks.contains(where: { $0.id == "srv-w" })
+                     && !store.tasks.contains(where: { $0.isWaitingOnUser }),
+                     "the approved task stays open but no longer waits")
+        let recorded = TodoistStubURLProtocol.recorded.count
+        store.approve(id: "srv-w")
+        suite.expect(store.pendingCount == 0
+                     && TodoistStubURLProtocol.recorded.count == recorded,
+                     "approving a task that no longer waits queues nothing")
+    }
+
+    /// A `have <agent>` line posts the stripped title with owner labels.
+    static func addCarriesOwnerLabels(_ suite: TestSuite) {
+        TodoistStubURLProtocol.reset()
+        let created = taskJSON(id: "srv-n", content: "review the API",
+                               labels: ["owner:claude", "state:working"])
+        TodoistStubURLProtocol.enqueue { recorded in
+            switch (recorded.method, recorded.url.path) {
+            case ("GET", "/api/v1/projects"):
+                return json(200, ["results": [], "next_cursor": NSNull()])
+            case ("POST", "/api/v1/tasks"):
+                return json(200, created)
+            case ("GET", "/api/v1/tasks/filter"):
+                return json(200, ["results": [], "next_cursor": NSNull()])
+            default:
+                return json(404, nil)
+            }
+        }
+        let (store, _) = makeStore()
+        let item = store.add(parsed("have claude review the API"))
+        suite.expect(item.title == "review the API"
+                     && item.labels == ["owner:claude", "state:working"],
+                     "adding a have line keeps the owner labels locally")
+        runAsync { await store.refresh() }
+        waitUntil { store.pendingCount == 0 }
+        let body = TodoistStubURLProtocol.recorded
+            .filter { $0.method == "POST" && $0.url.path == "/api/v1/tasks" }
+            .compactMap(\.body).compactMap {
+                try? JSONSerialization.jsonObject(with: $0) as? [String: Any]
+            }.first
+        suite.expect(body?["content"] as? String == "review the API"
+                     && body?["labels"] as? [String] == ["owner:claude", "state:working"],
+                     "the create posts the stripped title with the owner labels")
     }
 
     /// The filter travels with the settings backup; the dev-only base URL

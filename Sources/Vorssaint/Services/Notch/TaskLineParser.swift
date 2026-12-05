@@ -4,9 +4,10 @@
 import Foundation
 
 /// What a matched token meant: a due date (times fold into the date), the
-/// `#project`, or the priority. The island draws each kind as its own chip.
+/// `#project`, the priority, or the `have <agent>` handoff. The island
+/// draws each kind as its own chip.
 enum TaskTokenKind {
-    case date, project, priority
+    case date, project, priority, owner
 }
 
 /// One token the parser consumed, with where it sat in the typed line so the
@@ -17,14 +18,16 @@ struct ParsedTaskToken {
 }
 
 /// A typed line with its tokens taken out: the title, the optional due date
-/// with whether a time was given, the optional `#project`, and the priority
-/// where 1 is most urgent and 4 the default.
+/// with whether a time was given, the optional `#project`, the priority
+/// where 1 is most urgent and 4 the default, and the optional agent the
+/// line hands the task to (`have <agent>` or `ask <agent>` up front).
 struct ParsedTaskLine {
     let title: String
     let due: Date?
     let dueHasTime: Bool
     let project: String?
     let priority: Int
+    let owner: String?
     let tokens: [ParsedTaskToken]
 }
 
@@ -73,7 +76,22 @@ enum TaskLineParser {
         var project: String?
         var projectSet = false
         var priority = 4
+        var owner: String?
         var i = 0
+
+        // `have <agent>` / `ask <agent>` up front hands the task to that
+        // agent. The words leave the title and draw as their own chip.
+        if tokens.count >= 2 {
+            let verb = stripped(tokens[0].text).lowercased()
+            let agent = stripped(tokens[1].text).lowercased()
+            if (verb == "have" || verb == "ask"),
+               TaskAgentLabels.knownAgents.contains(agent) {
+                owner = agent
+                matched.append(ParsedTaskToken(range: tokens[0].range, kind: .owner))
+                matched.append(ParsedTaskToken(range: tokens[1].range, kind: .owner))
+                i = 2
+            }
+        }
 
         func stripped(_ text: String) -> String {
             var core = text
@@ -237,7 +255,24 @@ enum TaskLineParser {
         let title = titleParts.joined(separator: " ")
         matched.sort { $0.range.lowerBound < $1.range.lowerBound }
         return ParsedTaskLine(title: title, due: due, dueHasTime: dueHasTime,
-                              project: project, priority: priority, tokens: matched)
+                              project: project, priority: priority,
+                              owner: owner, tokens: matched)
+    }
+
+    /// The agent a half-typed line is heading to, for the ghost hint: the
+    /// capitalized name when the line opens with `have <agent>` or
+    /// `ask <agent>`, case-insensitively. Nil for anything else.
+    static func ownerHint(for line: String) -> String? {
+        let words = line.split(separator: " ", omittingEmptySubsequences: true)
+        guard words.count >= 2 else { return nil }
+        // Same trimming as the parser, so "have claude, fix x" hints too.
+        let edges = CharacterSet.punctuationCharacters.union(.whitespaces)
+        let verb = words[0].lowercased().trimmingCharacters(in: edges)
+        let agent = words[1].lowercased().trimmingCharacters(in: edges)
+        guard (verb == "have" || verb == "ask"),
+              TaskAgentLabels.knownAgents.contains(String(agent))
+        else { return nil }
+        return String(agent).capitalized
     }
 
     /// `!1`..`!4` and `p1`..`p4` as whole tokens, where 1 is most urgent.

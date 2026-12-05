@@ -28,6 +28,7 @@ final class TodoistTaskStore: TaskStore {
     private struct PendingOp: Codable {
         enum Kind: String, Codable {
             case create, close, reopen
+            case updateLabels, comment
         }
         var kind: Kind
         /// A temporary `todoist-pending-` id for creates, a server id after.
@@ -37,7 +38,14 @@ final class TodoistTaskStore: TaskStore {
         /// Sent as `X-Request-Id` so a create retried after a lost answer
         /// is not made twice. Optional so older queue files still decode.
         var requestID: String?
+        /// The replacement labels; set for updateLabels.
+        var labels: [String]?
+        /// The comment text; set for comment.
+        var comment: String?
     }
+
+    /// The note an approval leaves on the task for the agent to read.
+    static let approvalComment = "Approved by Steven from the notch"
 
     private struct PendingState: Codable {
         var ops: [PendingOp] = []
@@ -104,8 +112,38 @@ final class TodoistTaskStore: TaskStore {
 
     @discardableResult
     func add(_ parsed: ParsedTaskLine) -> TaskItem {
-        insert(title: parsed.title, due: parsed.due, dueHasTime: parsed.dueHasTime,
-               project: parsed.project, priority: parsed.priority, labels: [])
+        let labels = parsed.owner.map(TaskAgentLabels.workingLabels(owner:)) ?? []
+        return insert(title: parsed.title, due: parsed.due, dueHasTime: parsed.dueHasTime,
+                      project: parsed.project, priority: parsed.priority, labels: labels)
+    }
+
+    /// Approves a task waiting on Steven: `state:waiting` becomes
+    /// `state:done` locally right away, then syncs the labels and posts
+    /// the approval comment through the same offline queue as every
+    /// other write. The task stays open; the agent closes it.
+    func approve(id: String) {
+        let approved: Bool = withLock {
+            let id = resolvedLocked(id)
+            guard let index = items.firstIndex(where: { $0.id == id }),
+                  items[index].agentState == .waiting
+            else { return false }
+            let updated = TaskAgentLabels.replacingState(in: items[index].labels, with: .done)
+            items[index].labels = updated
+            // One approval in flight per task: a newer approve replaces
+            // the labels op, and the comment posts once per approve.
+            ops.removeAll { $0.kind == .updateLabels && $0.taskID == id }
+            ops.append(PendingOp(kind: .updateLabels, taskID: id, labels: updated))
+            ops.append(PendingOp(kind: .comment, taskID: id, requestID: UUID().uuidString,
+                                 comment: Self.approvalComment))
+            saveQueueLocked()
+            return true
+        }
+        guard approved else { return }
+        publishItems()
+        publishSyncIfNeeded()
+        if autoSync {
+            Task { await self.refresh() }
+        }
     }
 
     /// A local task moved in when connecting: same path as `add`, without
@@ -328,6 +366,31 @@ final class TodoistTaskStore: TaskStore {
                         awaitingChecked[op.taskID] = false
                         saveQueueLocked()
                     }
+                case .updateLabels:
+                    guard let labels = op.labels else {
+                        dropOp(matching: op)
+                        continue
+                    }
+                    _ = try await client.updateLabels(id: op.taskID, labels: labels)
+                    withLock {
+                        ops.removeAll { $0.kind == .updateLabels && $0.taskID == op.taskID }
+                        saveQueueLocked()
+                    }
+                case .comment:
+                    guard let comment = op.comment else {
+                        dropOp(matching: op)
+                        continue
+                    }
+                    try await client.addComment(taskID: op.taskID, content: comment,
+                                                requestID: op.requestID)
+                    withLock {
+                        if let index = ops.firstIndex(where: {
+                            $0.kind == .comment && $0.taskID == op.taskID && $0.comment == comment
+                        }) {
+                            ops.remove(at: index)
+                        }
+                        saveQueueLocked()
+                    }
                 }
             } catch {
                 switch error {
@@ -353,6 +416,10 @@ final class TodoistTaskStore: TaskStore {
     private func dropOp(matching op: PendingOp) {
         let remaining: Int = withLock {
             ops.removeAll { $0.taskID == op.taskID && $0.kind == op.kind }
+            if op.kind == .updateLabels {
+                // No "Approved" comment for a label change the server refused.
+                ops.removeAll { $0.taskID == op.taskID && $0.kind == .comment }
+            }
             if op.kind == .create {
                 items.removeAll { $0.id == op.taskID }
             } else if op.kind == .close {
@@ -389,11 +456,18 @@ final class TodoistTaskStore: TaskStore {
         }
         let pendingClose = Set(ops.filter { $0.kind == .close }.map(\.taskID))
         let pendingReopen = Set(ops.filter { $0.kind == .reopen }.map(\.taskID))
+        // Approvals the server has not shown yet: the local labels win
+        // until the queue drains, like a pending close.
+        var pendingLabels = [String: [String]]()
+        for op in ops where op.kind == .updateLabels {
+            if let labels = op.labels { pendingLabels[op.taskID] = labels }
+        }
         var kept: [TaskItem] = []
         for item in server {
             if hiddenIDs.contains(item.id) { continue }
             if pendingClose.contains(item.id) || awaitingChecked[item.id] == true { continue }
             var row = item
+            if let labels = pendingLabels[item.id] { row.labels = labels }
             if pendingReopen.contains(item.id) || awaitingChecked[item.id] == false {
                 row.completedAt = nil
             }

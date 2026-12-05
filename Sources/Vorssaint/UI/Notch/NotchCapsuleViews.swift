@@ -564,14 +564,16 @@ struct NotchCapsuleWatchStrip: View {
     }
 }
 
-/// The capsule's row: the tasks mark, then how many are overdue or due
-/// today. A click anywhere opens the island on the Tasks page.
+/// The capsule's row: the tasks mark, then how many tasks wait on Steven
+/// (agents asking for approval). A click anywhere opens the Tasks page.
 struct NotchCapsuleTasksStrip: View {
     @ObservedObject var service: NotchService
     let size: CGSize
     /// Another display's capsule, when the island shows on every display.
     var displayGeometry: NotchGeometry? = nil
-    @ObservedObject private var store = LocalTaskStore.shared
+    // The same source NotchService sizes the strip from: Todoist when
+    // connected, the local list otherwise.
+    @ObservedObject private var model = NotchTasksModel.shared
     @ObservedObject private var l10n = L10n.shared
 
     var body: some View {
@@ -582,11 +584,9 @@ struct NotchCapsuleTasksStrip: View {
                     .font(.system(size: CapsuleLayout.symbolSize, weight: .medium))
                     .foregroundStyle(NotchTasksStrip.tint)
                     .frame(width: CapsuleLayout.symbolWidth)
-                TimelineView(.periodic(from: .now, by: 60)) { context in
-                    Text("\(NotchTaskSupport.dueCount(tasks: store.tasks, now: context.date, calendar: .current))")
-                        .font(Font(CapsuleLayout.levelFont as CTFont))
-                        .lineLimit(1).truncationMode(.tail)
-                }
+                Text("\(NotchTaskSupport.waitingCount(tasks: model.store.tasks))")
+                    .font(Font(CapsuleLayout.levelFont as CTFont))
+                    .lineLimit(1).truncationMode(.tail)
             }
         }
         .accessibilityElement(children: .ignore)

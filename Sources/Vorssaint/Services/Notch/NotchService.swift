@@ -585,17 +585,16 @@ final class NotchService: ObservableObject {
         NotchWatchSupport.isEnabled() && NotchWatchService.shared.isActive
     }
 
-    /// Tasks with no due date wait on the page; the closed island only
-    /// shows what is overdue or due today.
+    /// Only what waits on Steven reaches the closed island: while no
+    /// task waits, Tasks claims no closed-island activity at all, even
+    /// with due tasks on the page. Music and agents keep priority.
     var hasTaskActivity: Bool {
         NotchTaskSupport.isEnabled()
-            && NotchTaskSupport.dueCount(tasks: LocalTaskStore.shared.tasks,
-                                         now: Date(), calendar: .current) > 0
+            && NotchTaskSupport.waitingCount(tasks: NotchTasksModel.shared.store.tasks) > 0
     }
 
     var taskStripCount: Int {
-        NotchTaskSupport.dueCount(tasks: LocalTaskStore.shared.tasks,
-                                  now: Date(), calendar: .current)
+        NotchTaskSupport.waitingCount(tasks: NotchTasksModel.shared.store.tasks)
     }
 
     var hasDownloadActivity: Bool {
@@ -4686,6 +4685,15 @@ final class NotchService: ObservableObject {
 
     private func bindEvents() {
         subscriptions.removeAll()
+        if modules.contains(.tasks) {
+            // A poll can bring a task that waits on Steven, or an approval can
+            // clear the last one: Tasks claims or frees the closed island.
+            NotchTasksModel.shared.objectWillChange.receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in
+                    self?.objectWillChange.send()
+                    self?.refreshPresentation()
+                }.store(in: &subscriptions)
+        }
         if modules.contains(.timer) {
             NotchTimerService.shared.$session.removeDuplicates().receive(on: DispatchQueue.main)
                 .sink { [weak self] _ in

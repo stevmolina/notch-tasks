@@ -34,6 +34,19 @@ if CommandLine.arguments.contains("--uninstall") {
 if NotchPresentationProbe.isRequested(by: CommandLine.arguments) {
     NotchPresentationProbe.runAndExit()
 }
+// Dev builds are ad-hoc signed, so each rebuild loses Keychain access to the
+// Todoist token. This saves it again as the app itself, read from stdin so
+// it never shows in the process list: `app --todoist-token-stdin < file`.
+if CommandLine.arguments.contains("--todoist-token-stdin") {
+    let raw = String(data: FileHandle.standardInput.readDataToEndOfFile(), encoding: .utf8) ?? ""
+    let token = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !token.isEmpty, TodoistTokenStore.save(token) else {
+        FileHandle.standardError.write(Data("TODOIST: no token saved\n".utf8))
+        exit(EXIT_FAILURE)
+    }
+    print("TODOIST: token saved")
+    exit(EXIT_SUCCESS)
+}
 #endif
 
 let app = NSApplication.shared

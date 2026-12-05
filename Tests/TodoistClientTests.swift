@@ -300,6 +300,10 @@ enum TodoistClientTests {
         suite.expect(failure(for: 500) == .server(status: 500),
                      "other statuses surface their code")
 
+        // Approving swaps the labels through POST /tasks/{id} and leaves
+        // the approval note through POST /comments.
+        labelsAndComments(suite)
+
         // The token lives in the Keychain under its own service, and tests
         // use a unique service name they delete afterwards.
         let service = "com.notch-tasks.todoist.tests.\(UUID().uuidString)"
@@ -315,5 +319,45 @@ enum TodoistClientTests {
         suite.expect(TodoistTokenStore.delete(service: service)
                      && TodoistTokenStore.read(service: service) == nil,
                      "deleting removes the token and reads back nil")
+    }
+
+    static func labelsAndComments(_ suite: TestSuite) {
+        TodoistStubURLProtocol.reset()
+        TodoistStubURLProtocol.enqueue(status: 200, json: [
+            "id": "w-1", "content": "Review", "priority": 4,
+            "checked": false, "labels": ["owner:claude", "state:done"],
+        ])
+        TodoistStubURLProtocol.enqueue(status: 200, json: ["id": "c-1"])
+        var updated: TodoistClient.Task?
+        let done = DispatchSemaphore(value: 0)
+        Task {
+            do {
+                updated = try await client().updateLabels(id: "w-1",
+                                                          labels: ["owner:claude", "state:done"])
+                try await client().addComment(taskID: "w-1",
+                                              content: TodoistTaskStore.approvalComment)
+            } catch {}
+            done.signal()
+        }
+        done.wait()
+        let recorded = TodoistStubURLProtocol.recorded
+        suite.expect(recorded.map { $0.method + " " + $0.url.path }
+                     == ["POST /api/v1/tasks/w-1", "POST /api/v1/comments"],
+                     "approving posts the labels and then the comment")
+        let labelBody = recorded.first.flatMap {
+            try? JSONSerialization.jsonObject(with: $0.body ?? Data()) as? [String: Any]
+        }
+        suite.expect(labelBody?["labels"] as? [String] == ["owner:claude", "state:done"],
+                     "the label update posts the full replacement labels")
+        let commentBody = recorded.dropFirst().first.flatMap {
+            try? JSONSerialization.jsonObject(with: $0.body ?? Data()) as? [String: Any]
+        }
+        suite.expect(commentBody?["task_id"] as? String == "w-1"
+                     && (commentBody?["content"] as? String)?.isEmpty == false,
+                     "the comment posts the task id and the approval text")
+        suite.expect(updated?.labels == ["owner:claude", "state:done"],
+                     "the label update decodes the updated task")
+        suite.expect(TodoistStubURLProtocol.recorded.first?.headers["Authorization"] == "Bearer secret",
+                     "the token still travels in the header")
     }
 }
