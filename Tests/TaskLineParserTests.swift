@@ -99,5 +99,46 @@ enum TaskLineParserTests {
         let spaced = TaskLineParser.parse("  tidy   desk   fri  ", now: wednesday, calendar: calendar)
         suite.expect(spaced.title == "tidy desk" && spaced.due == date(2026, 12, 4),
                      "the title collapses stray whitespace")
+
+        ownerPrefix(suite, wednesday: wednesday, calendar: calendar)
+        ownerHint(suite)
+    }
+
+    /// `have <agent>` / `ask <agent>` up front hands the task over: the
+    /// words leave the title and the owner rides along.
+    static func ownerPrefix(_ suite: TestSuite, wednesday: Date, calendar: Calendar) {
+        let handed = TaskLineParser.parse("have claude review the API", now: wednesday, calendar: calendar)
+        suite.expect(handed.owner == "claude" && handed.title == "review the API",
+                     "have <agent> sets the owner and leaves the title")
+        suite.expect(handed.tokens.map(\.kind) == [.owner, .owner],
+                     "the handoff words report as owner tokens for the chips")
+        let asked = TaskLineParser.parse("ASK CODEX fix the cache fri", now: wednesday, calendar: calendar)
+        suite.expect(asked.owner == "codex" && asked.title == "fix the cache",
+                     "the handoff matches case-insensitively and mixes with dates")
+        let bare = TaskLineParser.parse("have claude", now: wednesday, calendar: calendar)
+        suite.expect(bare.owner == "claude" && bare.title.isEmpty,
+                     "a bare handoff names the owner with no title left")
+        let unknown = TaskLineParser.parse("have dinner with Ana", now: wednesday, calendar: calendar)
+        suite.expect(unknown.owner == nil && unknown.title == "have dinner with Ana",
+                     "an unknown name stays in the title")
+        let mid = TaskLineParser.parse("we have claude on it", now: wednesday, calendar: calendar)
+        suite.expect(mid.owner == nil && mid.title == "we have claude on it",
+                     "the handoff only counts at the start of the line")
+        let lone = TaskLineParser.parse("have", now: wednesday, calendar: calendar)
+        suite.expect(lone.owner == nil && lone.title == "have",
+                     "a lone have is an ordinary word")
+    }
+
+    /// The ghost hint names the agent a half-typed line heads to.
+    static func ownerHint(_ suite: TestSuite) {
+        suite.expect(TaskLineParser.ownerHint(for: "have claude re") == "Claude",
+                     "a have prefix hints the capitalized agent")
+        suite.expect(TaskLineParser.ownerHint(for: "ASK grok x") == "Grok",
+                     "the hint matches case-insensitively")
+        suite.expect(TaskLineParser.ownerHint(for: "have dinner") == nil,
+                     "an unknown name hints nothing")
+        suite.expect(TaskLineParser.ownerHint(for: "have") == nil
+                     && TaskLineParser.ownerHint(for: "") == nil,
+                     "a verb alone or an empty line hints nothing")
     }
 }

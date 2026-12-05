@@ -74,5 +74,67 @@ enum LocalTaskStoreTests {
         suite.expect(groups.map(\.0) == [.overdue, .today, .later, .noDate]
                      && groups.map({ $0.1.map(\.title) }) == [["late"], ["now"], ["soon"], ["someday"]],
                      "the page groups overdue, today, later and dateless tasks in that order")
+
+        agentLabels(suite, now: now)
+    }
+
+    /// Owner and state ride on labels; the band, the count and the main
+    /// list split on them, and Approve flips waiting to done locally.
+    static func agentLabels(_ suite: TestSuite, now: Date) {
+        let waiting = TaskItem(title: "Review", labels: ["owner:claude", "state:waiting"])
+        let working = TaskItem(title: "Rethink", labels: ["owner:codex", "state:working"])
+        let plain = TaskItem(title: "Milk")
+        suite.expect(waiting.owner == "claude" && waiting.agentState == .waiting
+                     && waiting.isWaitingOnUser && !waiting.isAgentWorking,
+                     "owner and waiting state derive from the labels")
+        suite.expect(working.owner == "codex" && working.agentState == .working
+                     && working.isAgentWorking && !working.isWaitingOnUser,
+                     "a working task belongs to its agent")
+        suite.expect(plain.owner == nil && plain.agentState == nil
+                     && !plain.isWaitingOnUser && !plain.isAgentWorking,
+                     "a task without labels belongs to nobody")
+        let odd = TaskItem(title: "Odd", labels: ["owner:", "state:paused", "keep"])
+        suite.expect(odd.owner == nil && odd.agentState == nil,
+                     "empty owners and unknown states read as none")
+        suite.expect(TaskAgentLabels.workingLabels(owner: "Claude") == ["owner:claude", "state:working"],
+                     "a handoff labels the owner lowercased and working")
+        suite.expect(TaskAgentLabels.replacingState(in: ["owner:claude", "state:waiting", "keep"],
+                                                    with: .done)
+                     == ["owner:claude", "state:done", "keep"],
+                     "approving swaps the state label and keeps the rest")
+        suite.expect(TaskAgentLabels.replacingState(in: ["owner:claude"], with: .done)
+                     == ["owner:claude", "state:done"],
+                     "a task without a state label gains one")
+
+        let mixed = [waiting, working, plain,
+                     TaskItem(title: "Gone", labels: ["owner:muse", "state:waiting"],
+                              completedAt: now)]
+        suite.expect(NotchTaskSupport.waiting(tasks: mixed).map(\.title) == ["Review"],
+                     "the band holds open waiting tasks only")
+        suite.expect(NotchTaskSupport.waitingCount(tasks: mixed) == 1,
+                     "the closed island counts waiting tasks only")
+        suite.expect(NotchTaskSupport.agentWorkingCount(tasks: mixed) == 1,
+                     "the quiet line counts working tasks with an owner")
+        suite.expect(NotchTaskSupport.mainList(tasks: mixed).map(\.title) == ["Milk"],
+                     "the main list hides agent working and waiting tasks")
+
+        let memory = LocalTaskStore(fileURL: nil)
+        let handed = memory.add(TaskLineParser.parse("have claude review the API",
+                                                     now: now, calendar: Calendar(identifier: .gregorian)))
+        suite.expect(handed.title == "review the API"
+                     && handed.labels == ["owner:claude", "state:working"],
+                     "a have line adds the stripped title with owner labels")
+        let held = memory.add(TaskLineParser.parse("Buy milk", now: now,
+                                                   calendar: Calendar(identifier: .gregorian)))
+        suite.expect(held.labels.isEmpty, "a plain line adds no labels")
+        memory.approve(id: "missing")
+        suite.expect(memory.tasks.count == 2, "approving an unknown id changes nothing")
+        memory.approve(id: handed.id)
+        suite.expect(memory.tasks.first(where: { $0.id == handed.id })?.labels
+                     == ["owner:claude", "state:done"],
+                     "local approve flips the state to done and keeps the owner")
+        memory.approve(id: held.id)
+        suite.expect(memory.tasks.first(where: { $0.id == held.id })?.labels == ["state:done"],
+                     "approve on a labelless task still records the done state")
     }
 }

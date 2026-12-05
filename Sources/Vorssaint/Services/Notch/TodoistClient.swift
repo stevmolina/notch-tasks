@@ -237,6 +237,26 @@ struct TodoistClient {
         try await sendEmpty(method: "POST", path: "tasks/\(id)/reopen")
     }
 
+    /// `POST /tasks/{id}` with the full replacement labels. Approving
+    /// swaps `state:waiting` for `state:done` this way. Answers 200 with
+    /// the updated task.
+    func updateLabels(id: String, labels: [String]) async throws(TodoistError) -> Task {
+        let data = try await send(method: "POST", path: "tasks/\(id)",
+                                  body: ["labels": labels])
+        guard let decoded = try? JSONDecoder().decode(FailableTask.self, from: data),
+              let task = decoded.task
+        else { throw TodoistError.decoding }
+        return task
+    }
+
+    /// `POST /comments` with the task and the text. The approval note
+    /// lands on the task for the agent to read. Answers 200 with the
+    /// created comment.
+    func addComment(taskID: String, content: String) async throws(TodoistError) {
+        _ = try await send(method: "POST", path: "comments",
+                           body: ["task_id": taskID, "content": content])
+    }
+
     // MARK: - Transport
 
     private func request(method: String, path: String, query: [URLQueryItem] = [],

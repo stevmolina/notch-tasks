@@ -5,7 +5,8 @@
 
 Implements just what the notch needs, in memory: ``GET /api/v1/projects``,
 ``GET /api/v1/tasks/filter``, ``POST /api/v1/tasks``,
-``POST /api/v1/tasks/{id}/close`` and ``POST /api/v1/tasks/{id}/reopen``.
+``POST /api/v1/tasks/{id}/close`` and ``POST /api/v1/tasks/{id}/reopen``,
+``POST /api/v1/tasks/{id}`` (label updates) and ``POST /api/v1/comments``.
 Every request needs ``Authorization: Bearer test-token`` (anything else gets
 401) and every request line is printed as ``METHOD path -> status``.
 
@@ -59,8 +60,29 @@ TASKS = [
         "added_at": "2026-12-01T11:00:00Z",
         "due": None,
     },
+    {
+        "id": "task-3",
+        "content": "Review the API design",
+        "project_id": "proj-work",
+        "labels": ["owner:claude", "state:waiting"],
+        "priority": 4,
+        "checked": False,
+        "added_at": "2026-12-04T10:00:00Z",
+        "due": {"date": "2026-12-05", "is_recurring": False, "string": "today"},
+    },
+    {
+        "id": "task-4",
+        "content": "Rethink the caching layer",
+        "project_id": "proj-work",
+        "labels": ["owner:codex", "state:working"],
+        "priority": 2,
+        "checked": False,
+        "added_at": "2026-12-04T11:00:00Z",
+        "due": None,
+    },
 ]
-NEXT_ID = [3]
+NEXT_ID = [5]
+COMMENTS = []
 
 
 def task_view(task):
@@ -131,15 +153,45 @@ class Handler(BaseHTTPRequestHandler):
             NEXT_ID[0] += 1
             TASKS.append(task)
             self._send(200, task_view(task))
+        elif self.command == "POST" and path == "/api/v1/comments":
+            length = int(self.headers.get("Content-Length", 0))
+            try:
+                body = json.loads(self.rfile.read(length) or b"{}")
+            except (ValueError, OSError):
+                self._send(400, {"error": "bad JSON"})
+                return
+            if not body.get("task_id") or not body.get("content"):
+                self._send(400, {"error": "task_id and content are required"})
+                return
+            comment = {"id": f"comment-{len(COMMENTS) + 1}",
+                       "task_id": body["task_id"], "content": body["content"]}
+            COMMENTS.append(comment)
+            self._send(200, comment)
         elif self.command == "POST" and path.startswith("/api/v1/tasks/"):
             rest = path[len("/api/v1/tasks/"):]
             task_id, _, action = rest.partition("/")
             task = next((t for t in TASKS if t["id"] == task_id), None)
-            if task is None or action not in ("close", "reopen"):
+            if task is None:
                 self._send(404, {"error": "not found"})
                 return
-            task["checked"] = action == "close"
-            self._send(204)
+            if action in ("close", "reopen"):
+                task["checked"] = action == "close"
+                self._send(204)
+                return
+            if action == "":
+                length = int(self.headers.get("Content-Length", 0))
+                try:
+                    body = json.loads(self.rfile.read(length) or b"{}")
+                except (ValueError, OSError):
+                    self._send(400, {"error": "bad JSON"})
+                    return
+                if "labels" not in body:
+                    self._send(400, {"error": "labels are required"})
+                    return
+                task["labels"] = body["labels"]
+                self._send(200, task_view(task))
+                return
+            self._send(404, {"error": "not found"})
         else:
             self._send(404, {"error": "not found"})
 

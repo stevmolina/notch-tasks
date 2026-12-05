@@ -33,12 +33,31 @@ struct NotchTasksView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            NotchTaskField(text: $line, placeholder: text.addPlaceholder, handle: field,
-                           onSubmit: submit, onEscape: { line = ""; highlighted = nil },
-                           onMove: move)
-                .frame(height: 24)
+            HStack(spacing: 6) {
+                NotchTaskField(text: $line, placeholder: text.addPlaceholder, handle: field,
+                               onSubmit: submit, onEscape: { line = ""; highlighted = nil },
+                               onMove: move)
+                    .frame(height: 24)
+                if let hint = TaskLineParser.ownerHint(for: line) {
+                    Text(String(format: text.goesToFormat, locale: locale, hint))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.white.opacity(0.35))
+                        .lineLimit(1)
+                        .accessibilityHidden(true)
+                }
+            }
             if !line.trimmingCharacters(in: .whitespaces).isEmpty {
                 previewRow
+            }
+            waitingBand
+            if NotchTaskSupport.agentWorkingCount(tasks: store.tasks) > 0 {
+                Text(String(format: text.withAgentsFormat, locale: locale,
+                            NotchTaskSupport.agentWorkingCount(tasks: store.tasks)))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.45))
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityHidden(true)
             }
             TimelineView(.periodic(from: .now, by: 60)) { context in
                 list(now: context.date)
@@ -111,6 +130,7 @@ struct NotchTasksView: View {
         case .date: return .orange
         case .project: return .purple
         case .priority: return .red
+        case .owner: return .white
         }
     }
 
@@ -146,6 +166,57 @@ struct NotchTasksView: View {
         DispatchQueue.main.async { field.focus() }
     }
 
+    /// Tasks waiting on Steven sit above the list with who owns them and
+    /// an Approve button each. Approving hands the task back as done; the
+    /// agent closes it.
+    @ViewBuilder
+    private var waitingBand: some View {
+        let waiting = NotchTaskSupport.waiting(tasks: store.tasks)
+        if !waiting.isEmpty {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(text.waitingTitle).font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.45))
+                    .textCase(.uppercase)
+                ForEach(waiting) { task in
+                    HStack(alignment: .top, spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(task.title)
+                                .font(.system(size: 13))
+                                .foregroundStyle(.white.opacity(0.9))
+                                .lineLimit(2)
+                            if let detail = detail(task) {
+                                Text(detail)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.white.opacity(0.45))
+                                    .lineLimit(1)
+                            }
+                        }
+                        Spacer(minLength: 0)
+                        if let owner = task.owner {
+                            Text(owner.capitalized)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.white.opacity(0.75))
+                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                .background(.white.opacity(0.12), in: Capsule())
+                                .lineLimit(1)
+                                .accessibilityHidden(true)
+                        }
+                        Button(text.approve) { store.approve(id: task.id) }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.85))
+                            .padding(.horizontal, 8).padding(.vertical, 2)
+                            .background(.white.opacity(0.12), in: Capsule())
+                    }
+                    .padding(.horizontal, 6).padding(.vertical, 3)
+                    .background(RoundedRectangle(cornerRadius: 7)
+                        .fill(.white.opacity(0.05)))
+                    .padding(.horizontal, -6)
+                }
+            }
+        }
+    }
+
     @ViewBuilder
     private func list(now: Date) -> some View {
         let groups = NotchTaskSupport.grouped(tasks: shownTasks, now: now, calendar: calendar)
@@ -169,8 +240,10 @@ struct NotchTasksView: View {
     }
 
     /// Open tasks, with the ones tapped done shown as done until they leave.
+    /// Agent business stays out: owned working tasks are the agents', and
+    /// waiting ones sit in the band above.
     private var shownTasks: [TaskItem] {
-        store.tasks.map { task in
+        NotchTaskSupport.mainList(tasks: store.tasks).map { task in
             guard completing.ids.contains(task.id) else { return task }
             var copy = task
             copy.completedAt = nil
@@ -504,8 +577,8 @@ struct NotchTasksStrip: View {
         .accessibilityHint(FeatureStrings.notch(l10n.language).open)
     }
 
-    private func count(now: Date) -> Int {
-        NotchTaskSupport.dueCount(tasks: model.store.tasks, now: now, calendar: .current)
+    private func count(now _: Date) -> Int {
+        NotchTaskSupport.waitingCount(tasks: model.store.tasks)
     }
 }
 

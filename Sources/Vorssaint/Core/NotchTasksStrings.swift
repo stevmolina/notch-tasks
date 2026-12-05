@@ -26,6 +26,14 @@ struct NotchTasksStrings {
     let tokenPlaceholder: String
     let tokenHint: String
     let moveNote: String
+    /// The band of tasks waiting on Steven, above the list.
+    let waitingTitle: String
+    /// Approves a waiting task, on its row.
+    let approve: String
+    /// `%1$d` is the count of tasks the agents are working on.
+    let withAgentsFormat: String
+    /// `%1$@` is the capitalized agent a half-typed line heads to.
+    let goesToFormat: String
 }
 
 extension FeatureStrings {
@@ -50,7 +58,11 @@ extension FeatureStrings {
             disconnect: "Disconnect",
             tokenPlaceholder: "Todoist API token",
             tokenHint: "Find it in Todoist Settings › Integrations › Developer",
-            moveNote: "Connecting moves this Mac’s local tasks into Todoist."
+            moveNote: "Connecting moves this Mac’s local tasks into Todoist.",
+            waitingTitle: "Waiting on you",
+            approve: "Approve",
+            withAgentsFormat: "%1$d with agents",
+            goesToFormat: "goes to %1$@"
         )
         case .es: return NotchTasksStrings(
             title: "Tareas",
@@ -71,7 +83,11 @@ extension FeatureStrings {
             disconnect: "Desconectar",
             tokenPlaceholder: "Token de API de Todoist",
             tokenHint: "Está en Ajustes de Todoist › Integraciones › Desarrollador",
-            moveNote: "Al conectar, las tareas locales de este Mac se mueven a Todoist."
+            moveNote: "Al conectar, las tareas locales de este Mac se mueven a Todoist.",
+            waitingTitle: "Esperándote",
+            approve: "Aprobar",
+            withAgentsFormat: "%1$d con agentes",
+            goesToFormat: "va a %1$@"
         )
         case .ptBR: return NotchTasksStrings(
             title: "Tarefas",
@@ -92,7 +108,11 @@ extension FeatureStrings {
             disconnect: "Desconectar",
             tokenPlaceholder: "Token de API do Todoist",
             tokenHint: "Ele está em Ajustes do Todoist › Integrações › Desenvolvedor",
-            moveNote: "Ao conectar, as tarefas locais deste Mac vão para o Todoist."
+            moveNote: "Ao conectar, as tarefas locais deste Mac vão para o Todoist.",
+            waitingTitle: "Aguardando você",
+            approve: "Aprovar",
+            withAgentsFormat: "%1$d com agentes",
+            goesToFormat: "vai para %1$@"
         )
         case .de: return NotchTasksStrings(
             title: "Aufgaben",
@@ -113,7 +133,11 @@ extension FeatureStrings {
             disconnect: "Trennen",
             tokenPlaceholder: "Todoist-API-Token",
             tokenHint: "Zu finden unter Todoist-Einstellungen › Integrationen › Entwickler",
-            moveNote: "Beim Verbinden wandern die lokalen Aufgaben dieses Macs zu Todoist."
+            moveNote: "Beim Verbinden wandern die lokalen Aufgaben dieses Macs zu Todoist.",
+            waitingTitle: "Warten auf dich",
+            approve: "Freigeben",
+            withAgentsFormat: "%1$d bei Agenten",
+            goesToFormat: "geht an %1$@"
         )
         case .fr: return NotchTasksStrings(
             title: "Tâches",
@@ -134,7 +158,11 @@ extension FeatureStrings {
             disconnect: "Déconnecter",
             tokenPlaceholder: "Jeton API Todoist",
             tokenHint: "Dans Réglages Todoist › Intégrations › Développeur",
-            moveNote: "La connexion déplace les tâches locales de ce Mac vers Todoist."
+            moveNote: "La connexion déplace les tâches locales de ce Mac vers Todoist.",
+            waitingTitle: "En attente de toi",
+            approve: "Approuver",
+            withAgentsFormat: "%1$d chez les agents",
+            goesToFormat: "va à %1$@"
         )
         case .it: return NotchTasksStrings(
             title: "Attività",
@@ -155,7 +183,11 @@ extension FeatureStrings {
             disconnect: "Disconnetti",
             tokenPlaceholder: "Token API Todoist",
             tokenHint: "Lo trovi in Impostazioni di Todoist › Integrazioni › Sviluppatore",
-            moveNote: "La connessione sposta le attività locali di questo Mac in Todoist."
+            moveNote: "La connessione sposta le attività locali di questo Mac in Todoist.",
+            waitingTitle: "In attesa di te",
+            approve: "Approva",
+            withAgentsFormat: "%1$d con gli agenti",
+            goesToFormat: "va a %1$@"
         )
         case .tr: return NotchTasksStrings(
             title: "Görevler",
@@ -176,7 +208,11 @@ extension FeatureStrings {
             disconnect: "Bağlantıyı kes",
             tokenPlaceholder: "Todoist API jetonu",
             tokenHint: "Todoist Ayarları › Entegrasyonlar › Geliştirici altında bulunur",
-            moveNote: "Bağlanınca bu Mac üzerindeki yerel görevler Todoist içine taşınır."
+            moveNote: "Bağlanınca bu Mac üzerindeki yerel görevler Todoist içine taşınır.",
+            waitingTitle: "Seni bekliyor",
+            approve: "Onayla",
+            withAgentsFormat: "%1$d aracıda",
+            goesToFormat: "%1$@ adlı araca gider"
         )
         case .ru: return NotchTasksStrings(
             title: "Задачи",
@@ -197,7 +233,11 @@ extension FeatureStrings {
             disconnect: "Отключить",
             tokenPlaceholder: "API-токен Todoist",
             tokenHint: "Он находится в Настройках Todoist › Интеграции › Для разработчиков",
-            moveNote: "При подключении локальные задачи этого Mac перейдут в Todoist."
+            moveNote: "При подключении локальные задачи этого Mac перейдут в Todoist.",
+            waitingTitle: "Ждут тебя",
+            approve: "Одобрить",
+            withAgentsFormat: "%1$d у агентов",
+            goesToFormat: "к %1$@"
         )
         case .sk: return NotchTasksStrings(
             title: "Úlohy",
@@ -218,7 +258,11 @@ extension FeatureStrings {
             disconnect: "Odpojiť",
             tokenPlaceholder: "API token Todoist",
             tokenHint: "Nájdete ho v Nastaveniach Todoist › Integrácie › Vývojár",
-            moveNote: "Pripojením sa presunú lokálne úlohy tohto Macu do Todoist."
+            moveNote: "Pripojením sa presunú lokálne úlohy tohto Macu do Todoist.",
+            waitingTitle: "Čakajú na teba",
+            approve: "Schváliť",
+            withAgentsFormat: "%1$d u agentov",
+            goesToFormat: "ide na %1$@"
         )
         case .ja: return NotchTasksStrings(
             title: "タスク",
@@ -239,7 +283,11 @@ extension FeatureStrings {
             disconnect: "切断",
             tokenPlaceholder: "Todoist APIトークン",
             tokenHint: "Todoistの設定 › 連携 › 開発者で確認できます",
-            moveNote: "接続すると、このMacのローカルタスクはTodoistに移動します。"
+            moveNote: "接続すると、このMacのローカルタスクはTodoistに移動します。",
+            waitingTitle: "承認待ち",
+            approve: "承認する",
+            withAgentsFormat: "エージェント作業中 %1$d件",
+            goesToFormat: "%1$@へ引き継ぐ"
         )
         case .ko: return NotchTasksStrings(
             title: "작업",
@@ -260,7 +308,11 @@ extension FeatureStrings {
             disconnect: "연결 해제",
             tokenPlaceholder: "Todoist API 토큰",
             tokenHint: "Todoist 설정 › 통합 › 개발자에서 확인할 수 있습니다",
-            moveNote: "연결하면 이 Mac의 로컬 작업이 Todoist로 이동합니다."
+            moveNote: "연결하면 이 Mac의 로컬 작업이 Todoist로 이동합니다.",
+            waitingTitle: "승인 대기 중",
+            approve: "승인",
+            withAgentsFormat: "에이전트 작업 중 %1$d개",
+            goesToFormat: "%1$@에게 전달"
         )
         case .uk: return NotchTasksStrings(
             title: "Задачі",
@@ -281,7 +333,11 @@ extension FeatureStrings {
             disconnect: "Відключити",
             tokenPlaceholder: "API-токен Todoist",
             tokenHint: "Він знаходиться в Налаштуваннях Todoist › Інтеграції › Для розробників",
-            moveNote: "Під час підключення локальні задачі цього Mac перейдуть у Todoist."
+            moveNote: "Під час підключення локальні задачі цього Mac перейдуть у Todoist.",
+            waitingTitle: "Чекають на тебе",
+            approve: "Схвалити",
+            withAgentsFormat: "%1$d в агентів",
+            goesToFormat: "до %1$@"
         )
         case .zhHans: return NotchTasksStrings(
             title: "任务",
@@ -302,7 +358,11 @@ extension FeatureStrings {
             disconnect: "断开连接",
             tokenPlaceholder: "Todoist API 令牌",
             tokenHint: "可在 Todoist 设置 › 集成 › 开发者中找到",
-            moveNote: "连接后，这台 Mac 上的本地任务将移至 Todoist。"
+            moveNote: "连接后，这台 Mac 上的本地任务将移至 Todoist。",
+            waitingTitle: "等你处理",
+            approve: "批准",
+            withAgentsFormat: "%1$d 个在代理人处",
+            goesToFormat: "转交给%1$@"
         )
         case .zhTW: return NotchTasksStrings(
             title: "任務",
@@ -323,7 +383,11 @@ extension FeatureStrings {
             disconnect: "中斷連線",
             tokenPlaceholder: "Todoist API 權杖",
             tokenHint: "可在 Todoist 設定 › 整合 › 開發人員中找到",
-            moveNote: "連線後，這部 Mac 上的本機任務將移至 Todoist。"
+            moveNote: "連線後，這部 Mac 上的本機任務將移至 Todoist。",
+            waitingTitle: "等你處理",
+            approve: "核准",
+            withAgentsFormat: "%1$d 個在代理人處",
+            goesToFormat: "轉交給%1$@"
         )
         case .zhHK: return NotchTasksStrings(
             title: "任務",
@@ -344,7 +408,11 @@ extension FeatureStrings {
             disconnect: "斷開連線",
             tokenPlaceholder: "Todoist API 權杖",
             tokenHint: "喺 Todoist 設定 › 整合 › 開發人員搵到",
-            moveNote: "連線之後，呢部 Mac 嘅本地任務會搬去 Todoist。"
+            moveNote: "連線之後，呢部 Mac 嘅本地任務會搬去 Todoist。",
+            waitingTitle: "等你處理",
+            approve: "批准",
+            withAgentsFormat: "%1$d 個喺代理人度",
+            goesToFormat: "交畀%1$@"
         )
         }
     }
