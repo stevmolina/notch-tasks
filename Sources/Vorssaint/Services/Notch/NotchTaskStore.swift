@@ -101,6 +101,23 @@ final class LocalTaskStore: TaskStore {
         lock.unlock()
     }
 
+    /// Takes back tasks that never reached Todoist, on a disconnect.
+    func restore(_ items: [TaskItem]) {
+        guard !items.isEmpty else { return }
+        lock.lock()
+        tasks.append(contentsOf: items)
+        saveLocked()
+        lock.unlock()
+    }
+
+    /// Drops every task, for the one-time move into Todoist on connect.
+    func removeAll() {
+        lock.lock()
+        tasks.removeAll()
+        saveLocked()
+        lock.unlock()
+    }
+
     private func mutate(id: String, _ change: (inout TaskItem) -> Void) {
         lock.lock()
         if let index = tasks.firstIndex(where: { $0.id == id }) {

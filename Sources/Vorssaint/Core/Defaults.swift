@@ -942,6 +942,12 @@ enum DefaultsKey {
     static let notchWatchCondition = "notchWatchCondition"
     // Tasks: a paper task list in the island.
     static let notchTasksEnabled = "notchTasksEnabled"
+    // The Todoist filter whose tasks the island shows. Registered, so it
+    // joins the settings backup.
+    static let notchTasksTodoistFilter = "notchTasksTodoistFilter"
+    // Dev-only base URL override for the local Todoist mock server.
+    // Unregistered and never exported: it names one machine's mock.
+    static let notchTasksTodoistBaseURL = "notchTasksTodoistBaseURL"
     static let notchCalendarEnabled = "notchCalendarEnabled"
     static let notchCalendarCountdown = "notchCalendarCountdown"
     static let notchCalendarCountdownLead = "notchCalendarCountdownLead" // minutes before a start, chosen events included
@@ -1604,6 +1610,7 @@ enum Defaults {
         DefaultsKey.notchWatchSound: true,
         DefaultsKey.notchWatchCondition: NotchWatchCondition.changes.rawValue,
         DefaultsKey.notchTasksEnabled: true,
+        DefaultsKey.notchTasksTodoistFilter: TodoistClient.defaultFilter,
         DefaultsKey.notchEnabled: false,
         DefaultsKey.notchDisplay: NotchDisplay.automatic.rawValue,
         DefaultsKey.notchSilhouette: NotchSilhouette.capsule.rawValue,
