@@ -1,0 +1,520 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Vorssaint
+
+import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+
+enum TodoistTaskStoreTests {
+    static var utc: Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "UTC")!
+        return calendar
+    }
+
+    static func waitUntil(timeout: TimeInterval = 10, _ condition: () -> Bool) {
+        let end = Date().addingTimeInterval(timeout)
+        while !condition() {
+            if Date() > end { return }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.005))
+        }
+    }
+
+    static func runAsync(_ work: @escaping () async throws -> Void) {
+        var done = false
+        Task {
+            try? await work()
+            done = true
+        }
+        waitUntil { done }
+    }
+
+    static func tempDir() -> URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("com.vorssaint.tests.todoist-\(UUID().uuidString)",
+                                   isDirectory: true)
+    }
+
+    static func isolatedDefaults() -> UserDefaults {
+        UserDefaults(suiteName: "com.vorssaint.tests.todoist.\(UUID().uuidString)")!
+    }
+
+    static func stubSession() -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [TodoistStubURLProtocol.self]
+        return URLSession(configuration: config)
+    }
+
+    static func makeStore(token: String? = "secret",
+                          session: URLSession? = nil,
+                          defaults: UserDefaults? = nil,
+                          directory: URL? = tempDir()) -> (TodoistTaskStore, UserDefaults) {
+        let defaults = defaults ?? isolatedDefaults()
+        // No auto-kicks: every refresh is explicit, so overlapping refreshes
+        // cannot race and each test is deterministic.
+        let store = TodoistTaskStore(token: { token }, session: session ?? stubSession(),
+                                     baseURL: URL(string: "https://todoist.example/api/v1")!,
+                                     defaults: defaults, calendar: utc, directory: directory,
+                                     autoSync: false)
+        return (store, defaults)
+    }
+
+    static func parsed(_ line: String) -> ParsedTaskLine {
+        let now = utc.date(from: DateComponents(year: 2026, month: 12, day: 2,
+                                                hour: 10, minute: 0))!
+        return TaskLineParser.parse(line, now: now, calendar: utc)
+    }
+
+    static func json(_ status: Int, _ object: Any?) -> (HTTPURLResponse, Data) {
+        let data = object.map { try! JSONSerialization.data(withJSONObject: $0) } ?? Data()
+        return (HTTPURLResponse(url: URL(string: "https://todoist.example/api/v1/x")!,
+                                statusCode: status, httpVersion: nil,
+                                headerFields: [:])!, data)
+    }
+
+    static func taskJSON(id: String, content: String, projectID: String? = nil,
+                         priority: Int = 1, due: [String: Any]? = nil) -> [String: Any] {
+        var task: [String: Any] = ["id": id, "content": content, "priority": priority,
+                                   "checked": false, "labels": [],
+                                   "added_at": "2026-12-02T10:00:00Z"]
+        if let projectID { task["project_id"] = projectID }
+        if let due { task["due"] = due }
+        return task
+    }
+
+    static func run(_ suite: TestSuite) {
+        addInsertsInstantlyThenSyncs(suite)
+        projectMapping(suite)
+        priorityAndDueFormatting(suite)
+        offlineQueueReplaysInOrder(suite)
+        pendingCloseDoesNotReappear(suite)
+        deleteNeverHitsTheNetwork(suite)
+        conversionAndCache(suite)
+        rateLimitBackoff(suite)
+        backupKeys(suite)
+        modelConnectAndDisconnect(suite)
+    }
+
+    /// Connecting validates the token, stores it, moves open local tasks
+    /// into Todoist once, clears the local file and switches the list over.
+    /// A rejected token stores nothing and keeps the local list.
+    static func modelConnectAndDisconnect(_ suite: TestSuite) {
+        TodoistStubURLProtocol.reset()
+        let migrated = taskJSON(id: "srv-m", content: "Local one")
+        TodoistStubURLProtocol.enqueue { recorded in
+            switch (recorded.method, recorded.url.path) {
+            case ("GET", "/api/v1/projects"):
+                return json(200, ["results": [], "next_cursor": NSNull()])
+            case ("POST", "/api/v1/tasks"):
+                return json(200, migrated)
+            case ("GET", "/api/v1/tasks/filter"):
+                return json(200, ["results": [migrated], "next_cursor": NSNull()])
+            default:
+                return json(404, nil)
+            }
+        }
+        let service = "com.notch-tasks.todoist.tests.\(UUID().uuidString)"
+        let directory = tempDir()
+        let local = LocalTaskStore(fileURL: tempDir().appendingPathComponent("tasks.json"))
+        local.add(parsed("Local one"))
+        let model = NotchTasksModel(local: local, defaults: isolatedDefaults(),
+                                    tokenService: service, session: stubSession(),
+                                    directory: directory)
+        suite.expect(model.tokenPresent == false && model.store is LocalTaskStore,
+                     "without a token the model serves the local store")
+        var connectError: NotchTasksModel.ConnectError?
+        runAsync {
+            do {
+                try await model.connect(token: "test-token")
+            } catch let error as NotchTasksModel.ConnectError {
+                connectError = error
+            }
+        }
+        suite.expect(connectError == nil, "a valid token connects without error")
+        suite.expect(TodoistTokenStore.read(service: service) == "test-token",
+                     "connecting stores the token in the Keychain")
+        suite.expect(model.tokenPresent && model.store is TodoistTaskStore,
+                     "after connecting the model serves the Todoist store")
+        suite.expect(local.tasks.isEmpty,
+                     "connecting with local tasks present clears the local file")
+        let moved = (model.store as? TodoistTaskStore)?.tasks
+            .contains(where: { $0.title == "Local one" })
+        suite.expect(moved == true,
+                     "open local tasks are pushed into Todoist on connect")
+        model.disconnect()
+        suite.expect(TodoistTokenStore.read(service: service) == nil
+                     && model.tokenPresent == false && model.store is LocalTaskStore,
+                     "disconnecting deletes the token and restores the local store")
+        TodoistTokenStore.delete(service: service)
+
+        // A rejected token stores nothing.
+        TodoistStubURLProtocol.reset()
+        TodoistStubURLProtocol.enqueue(status: 401)
+        let rejectedService = "com.notch-tasks.todoist.tests.\(UUID().uuidString)"
+        let rejected = NotchTasksModel(local: LocalTaskStore(fileURL: nil),
+                                       defaults: isolatedDefaults(),
+                                       tokenService: rejectedService,
+                                       session: stubSession(), directory: tempDir())
+        var rejectedError: NotchTasksModel.ConnectError?
+        runAsync {
+            do {
+                try await rejected.connect(token: "bad-token")
+            } catch let error as NotchTasksModel.ConnectError {
+                rejectedError = error
+            }
+        }
+        suite.expect(rejectedError == .invalid
+                     && TodoistTokenStore.read(service: rejectedService) == nil
+                     && rejected.store is LocalTaskStore,
+                     "a rejected token stores nothing and keeps the local list")
+        TodoistTokenStore.delete(service: rejectedService)
+    }
+
+    /// Adding shows the row right away with a temporary id; the sync
+    /// rewrites it to the server id.
+    static func addInsertsInstantlyThenSyncs(_ suite: TestSuite) {
+        TodoistStubURLProtocol.reset()
+        let created = taskJSON(id: "srv-1", content: "Call Dana", priority: 4,
+                               due: ["date": "2026-12-04", "is_recurring": false])
+        var filterResults: [[String: Any]] = []
+        TodoistStubURLProtocol.enqueue { recorded in
+            switch (recorded.method, recorded.url.path) {
+            case ("GET", "/api/v1/projects"):
+                return json(200, ["results": [], "next_cursor": NSNull()])
+            case ("POST", "/api/v1/tasks"):
+                return json(200, created)
+            case ("GET", "/api/v1/tasks/filter"):
+                return json(200, ["results": filterResults, "next_cursor": NSNull()])
+            default:
+                return json(404, nil)
+            }
+        }
+        let (store, _) = makeStore()
+        let item = store.add(parsed("Call Dana fri !"))
+        suite.expect(item.id.hasPrefix("todoist-pending-") && store.tasks.count == 1,
+                     "adding inserts the row instantly with a temporary id")
+        filterResults = [created]
+        runAsync { await store.refresh() }
+        waitUntil { store.pendingCount == 0 }
+        suite.expect(store.tasks.count == 1 && store.tasks.first?.id == "srv-1"
+                     && store.tasks.first?.title == "Call Dana",
+                     "the sync rewrites the temporary id to the server id")
+        suite.expect(store.syncState == .idle, "a clean sync leaves the state idle")
+    }
+
+    /// `#project` maps to an existing project case-insensitively; without a
+    /// match the task stays in the Inbox and keeps the `#word` in its content.
+    static func projectMapping(_ suite: TestSuite) {
+        TodoistStubURLProtocol.reset()
+        TodoistStubURLProtocol.enqueue { recorded in
+            switch (recorded.method, recorded.url.path) {
+            case ("GET", "/api/v1/projects"):
+                return json(200, ["results": [["id": "p-work", "name": "Work"]],
+                                             "next_cursor": NSNull()])
+            case ("POST", "/api/v1/tasks"):
+                return json(200, taskJSON(id: "srv-x", content: "x"))
+            case ("GET", "/api/v1/tasks/filter"):
+                return json(200, ["results": [], "next_cursor": NSNull()])
+            default:
+                return json(404, nil)
+            }
+        }
+        let (store, _) = makeStore()
+        runAsync { await store.refresh() }
+        waitUntil { store.syncState == .idle || store.pendingCount == 0 }
+        store.add(parsed("Write report #WORK"))
+        store.add(parsed("Water plants #NoSuch"))
+        runAsync { await store.refresh() }
+        waitUntil { store.pendingCount == 0 }
+        let bodies = TodoistStubURLProtocol.recorded
+            .filter { $0.method == "POST" && $0.url.path == "/api/v1/tasks" }
+            .compactMap { $0.body }
+            .compactMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        let matched = bodies.first(where: { ($0["content"] as? String) == "Write report" })
+        let unmatched = bodies.first(where: {
+            ($0["content"] as? String)?.contains("NoSuch") == true
+        })
+        suite.expect(matched?["project_id"] as? String == "p-work",
+                     "a #project matching an existing project posts its id")
+        suite.expect(unmatched?["project_id"] == nil
+                     && (unmatched?["content"] as? String) == "Water plants #NoSuch",
+                     "an unmatched #project stays in the Inbox with the word kept")
+    }
+
+    /// User priorities p1..p4 post as API 4..1; a time posts due_datetime,
+    /// a bare date posts due_date.
+    static func priorityAndDueFormatting(_ suite: TestSuite) {
+        TodoistStubURLProtocol.reset()
+        TodoistStubURLProtocol.enqueue { recorded in
+            switch (recorded.method, recorded.url.path) {
+            case ("GET", "/api/v1/projects"):
+                return json(200, ["results": [], "next_cursor": NSNull()])
+            case ("POST", "/api/v1/tasks"):
+                return json(200, taskJSON(id: "srv-x", content: "x"))
+            case ("GET", "/api/v1/tasks/filter"):
+                return json(200, ["results": [], "next_cursor": NSNull()])
+            default:
+                return json(404, nil)
+            }
+        }
+        let (store, _) = makeStore()
+        store.add(parsed("Urgent 3pm !"))
+        store.add(parsed("Someday p3 fri"))
+        runAsync { await store.refresh() }
+        waitUntil { store.pendingCount == 0 }
+        let bodies = TodoistStubURLProtocol.recorded
+            .filter { $0.method == "POST" && $0.url.path == "/api/v1/tasks" }
+            .compactMap { $0.body }
+            .compactMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        let urgent = bodies.first(where: { ($0["priority"] as? Int) == 4 })
+        let mild = bodies.first(where: { ($0["priority"] as? Int) == 2 })
+        suite.expect(urgent?["due_datetime"] != nil && urgent?["due_date"] == nil,
+                     "a time posts due_datetime and no due_date")
+        suite.expect(mild?["due_date"] != nil && mild?["due_datetime"] == nil,
+                     "a bare date posts due_date and no due_datetime")
+        suite.expect(TodoistTaskStore.apiPriority(userPriority: 1) == 4
+                     && TodoistTaskStore.apiPriority(userPriority: 4) == 1
+                     && TodoistTaskStore.userPriority(apiPriority: 4) == 1
+                     && TodoistTaskStore.userPriority(apiPriority: 1) == 4,
+                     "priorities map user 1..4 to API 4..1 and back")
+    }
+
+    /// Offline work persists to the queue file and replays oldest-first when
+    /// the network returns, with temporary ids rewritten along the way.
+    static func offlineQueueReplaysInOrder(_ suite: TestSuite) {
+        TodoistStubURLProtocol.reset()
+        var online = false
+        TodoistStubURLProtocol.enqueue { recorded in
+            guard online else { throw URLError(.notConnectedToInternet) }
+            switch (recorded.method, recorded.url.path) {
+            case ("GET", "/api/v1/projects"):
+                return json(200, ["results": [], "next_cursor": NSNull()])
+            case ("POST", "/api/v1/tasks"):
+                return json(200, taskJSON(id: "srv-9", content: "Offline task"))
+            case ("POST", "/api/v1/tasks/srv-9/close"):
+                return json(204, nil)
+            case ("GET", "/api/v1/tasks/filter"):
+                return json(200, ["results": [], "next_cursor": NSNull()])
+            default:
+                return json(404, nil)
+            }
+        }
+        let directory = tempDir()
+        let (store, _) = makeStore(directory: directory)
+        let item = store.add(parsed("Offline task"))
+        store.complete(id: item.id)
+        runAsync { await store.refresh() }
+        waitUntil { store.syncState == .offline(pending: 2) }
+        suite.expect(store.syncState == .offline(pending: 2),
+                     "offline work waits in the queue with its count shown")
+        // A second store over the same directory reads the persisted queue.
+        let revived = TodoistTaskStore(token: { "secret" }, session: stubSession(),
+                                       baseURL: URL(string: "https://todoist.example/api/v1")!,
+                                       defaults: isolatedDefaults(), calendar: utc,
+                                       directory: directory,
+                                       autoSync: false)
+        suite.expect(revived.pendingCount == 2,
+                     "pending operations survive a relaunch from the queue file")
+        let queueFile = directory.appendingPathComponent("todoist-queue.json")
+        let attributes = try? FileManager.default.attributesOfItem(atPath: queueFile.path)
+        suite.expect((attributes?[.posixPermissions] as? NSNumber)?.intValue == 0o600,
+                     "the queue file is readable only by its owner")
+        online = true
+        runAsync { await revived.refresh() }
+        waitUntil { revived.pendingCount == 0 }
+        let paths = TodoistStubURLProtocol.recorded.map { $0.method + " " + $0.url.path }
+        func order(of first: String, before second: String) -> Bool {
+            guard let a = paths.firstIndex(of: first),
+                  let b = paths.firstIndex(of: second) else { return false }
+            return a < b
+        }
+        suite.expect(order(of: "POST /api/v1/tasks",
+                           before: "POST /api/v1/tasks/srv-9/close"),
+                     "the queue replays oldest-first with the temp id rewritten")
+        suite.expect(revived.pendingCount == 0 && revived.syncState == .idle,
+                     "a replayed queue leaves the state idle")
+    }
+
+    /// A task closed while offline stays hidden through the next poll even
+    /// when the server still lists it as open.
+    static func pendingCloseDoesNotReappear(_ suite: TestSuite) {
+        TodoistStubURLProtocol.reset()
+        var online = false
+        let remote = taskJSON(id: "srv-5", content: "Defer me", priority: 4)
+        TodoistStubURLProtocol.enqueue { recorded in
+            guard online else { throw URLError(.notConnectedToInternet) }
+            switch (recorded.method, recorded.url.path) {
+            case ("GET", "/api/v1/projects"):
+                return json(200, ["results": [], "next_cursor": NSNull()])
+            case ("GET", "/api/v1/tasks/filter"):
+                return json(200, ["results": [remote], "next_cursor": NSNull()])
+            case ("POST", "/api/v1/tasks/srv-5/close"):
+                return json(204, nil)
+            default:
+                return json(404, nil)
+            }
+        }
+        let (store, _) = makeStore()
+        runAsync { await store.refresh() }
+        let row = store.add(parsed("Seed"))
+        _ = row
+        // Seed the list with the server row directly through a poll.
+        online = true
+        runAsync { await store.refresh() }
+        waitUntil { store.tasks.contains(where: { $0.id == "srv-5" }) }
+        online = false
+        store.complete(id: "srv-5")
+        suite.expect(store.tasks.first(where: { $0.id == "srv-5" })?.isCompleted == true,
+                     "completing stamps the row locally right away")
+        runAsync { await store.refresh() }
+        waitUntil { store.pendingCount == 1 }
+        suite.expect(!store.tasks.contains(where: { $0.id == "srv-5" && !$0.isCompleted })
+                     && store.syncState == .offline(pending: 1),
+                     "a pending close stays hidden through the next poll")
+        online = true
+        runAsync { await store.refresh() }
+        waitUntil { store.pendingCount == 0 }
+        suite.expect(!store.tasks.contains(where: { $0.id == "srv-5" }),
+                     "after the close lands, the poll drops the row")
+    }
+
+    /// Deleting hides the row locally only: no DELETE ever goes out, and a
+    /// later poll does not bring the row back.
+    static func deleteNeverHitsTheNetwork(_ suite: TestSuite) {
+        TodoistStubURLProtocol.reset()
+        let remote = taskJSON(id: "srv-7", content: "Gone from view")
+        TodoistStubURLProtocol.enqueue { recorded in
+            switch (recorded.method, recorded.url.path) {
+            case ("GET", "/api/v1/projects"):
+                return json(200, ["results": [], "next_cursor": NSNull()])
+            case ("GET", "/api/v1/tasks/filter"):
+                return json(200, ["results": [remote], "next_cursor": NSNull()])
+            default:
+                return json(404, nil)
+            }
+        }
+        let directory = tempDir()
+        let (store, _) = makeStore(directory: directory)
+        runAsync { await store.refresh() }
+        waitUntil { store.tasks.contains(where: { $0.id == "srv-7" }) }
+        TodoistStubURLProtocol.reset()
+        // The server still lists the task: it was completed, not deleted.
+        TodoistStubURLProtocol.enqueue { recorded in
+            switch (recorded.method, recorded.url.path) {
+            case ("GET", "/api/v1/projects"):
+                return json(200, ["results": [], "next_cursor": NSNull()])
+            case ("GET", "/api/v1/tasks/filter"):
+                return json(200, ["results": [remote], "next_cursor": NSNull()])
+            default:
+                return json(404, nil)
+            }
+        }
+        store.delete(id: "srv-7")
+        runAsync { await store.refresh() }
+        waitUntil(timeout: 3) { !store.tasks.contains(where: { $0.id == "srv-7" }) }
+        let methods = TodoistStubURLProtocol.recorded.map(\.method)
+        suite.expect(!methods.contains("DELETE"),
+                     "deleting a Todoist task never hits the network")
+        suite.expect(!store.tasks.contains(where: { $0.id == "srv-7" }),
+                     "the hidden row stays hidden through the next poll")
+    }
+
+    /// Server rows convert (priority, timed and dateless dues, labels) and
+    /// the last good list survives a relaunch for an instant launch.
+    static func conversionAndCache(_ suite: TestSuite) {
+        TodoistStubURLProtocol.reset()
+        let timed = taskJSON(id: "srv-t", content: "Timed", priority: 3,
+                             due: ["date": "2026-12-03",
+                                   "datetime": "2026-12-03T15:30:00Z",
+                                   "string": "Dec 3 3:30pm", "is_recurring": false])
+        let dated = taskJSON(id: "srv-d", content: "Dated", priority: 4,
+                             due: ["date": "2026-12-04", "is_recurring": false])
+        let dateless = taskJSON(id: "srv-n", content: "Whenever")
+        TodoistStubURLProtocol.enqueue { recorded in
+            switch (recorded.method, recorded.url.path) {
+            case ("GET", "/api/v1/projects"):
+                return json(200, ["results": [["id": "p1", "name": "Work"]],
+                                             "next_cursor": NSNull()])
+            case ("GET", "/api/v1/tasks/filter"):
+                return json(200, ["results": [timed, dated, dateless],
+                                             "next_cursor": NSNull()])
+            default:
+                return json(404, nil)
+            }
+        }
+        let directory = tempDir()
+        let (store, _) = makeStore(directory: directory)
+        runAsync { await store.refresh() }
+        waitUntil { store.tasks.count == 3 }
+        let byID = Dictionary(uniqueKeysWithValues: store.tasks.map { ($0.id, $0) })
+        suite.expect(byID["srv-t"]?.dueHasTime == true
+                     && byID["srv-t"]?.priority == 2,
+                     "a timed API priority 3 becomes user priority 2 with a time")
+        let day = utc.date(from: DateComponents(year: 2026, month: 12, day: 4))!
+        suite.expect(byID["srv-d"]?.due == day && byID["srv-d"]?.dueHasTime == false
+                     && byID["srv-d"]?.priority == 1,
+                     "a dated API priority 4 becomes user priority 1 at midnight")
+        suite.expect(byID["srv-n"]?.due == nil,
+                     "a dateless task converts with no due")
+        let cacheFile = directory.appendingPathComponent("todoist-cache.json")
+        let attributes = try? FileManager.default.attributesOfItem(atPath: cacheFile.path)
+        suite.expect((attributes?[.posixPermissions] as? NSNumber)?.intValue == 0o600,
+                     "the cache file is readable only by its owner")
+        // Relaunch offline: the cached list shows instantly.
+        TodoistStubURLProtocol.reset()
+        TodoistStubURLProtocol.enqueue { _ in throw URLError(.notConnectedToInternet) }
+        let relaunched = TodoistTaskStore(token: { "secret" }, session: stubSession(),
+                                          baseURL: URL(string: "https://todoist.example/api/v1")!,
+                                          defaults: isolatedDefaults(), calendar: utc,
+                                          directory: directory,
+                                          autoSync: false)
+        suite.expect(relaunched.tasks.count == 3,
+                     "the last good list loads from disk at launch")
+    }
+
+    /// A 429 sets an error state and the store backs off instead of
+    /// hammering the API.
+    static func rateLimitBackoff(_ suite: TestSuite) {
+        TodoistStubURLProtocol.reset()
+        TodoistStubURLProtocol.enqueue { recorded in
+            switch (recorded.method, recorded.url.path) {
+            case ("GET", "/api/v1/projects"):
+                return json(200, ["results": [], "next_cursor": NSNull()])
+            case ("GET", "/api/v1/tasks/filter"):
+                let response = HTTPURLResponse(url: recorded.url, statusCode: 429,
+                                               httpVersion: nil,
+                                               headerFields: ["Retry-After": "120"])!
+                return (response, Data())
+            default:
+                return json(404, nil)
+            }
+        }
+        let (store, _) = makeStore()
+        runAsync { await store.refresh() }
+        waitUntil { store.syncState == .error("Rate limited, retrying") }
+        suite.expect(store.syncState == .error("Rate limited, retrying"),
+                     "a 429 surfaces a rate-limited error")
+        let count = TodoistStubURLProtocol.recorded.count
+        runAsync { await store.refresh() }
+        suite.expect(TodoistStubURLProtocol.recorded.count == count,
+                     "the store backs off instead of retrying through Retry-After")
+    }
+
+    /// The filter travels with the settings backup; the dev-only base URL
+    /// and the Keychain token never do.
+    static func backupKeys(_ suite: TestSuite) {
+        suite.expect(TodoistClient.defaultFilter == "overdue | today | 7 days | (no date & #Inbox)",
+                     "the default filter covers soon, overdue and dateless Inbox tasks")
+        suite.expect(Defaults.registeredDefaults[DefaultsKey.notchTasksTodoistFilter] as? String
+                     == TodoistClient.defaultFilter,
+                     "the filter is a registered default with the documented value")
+        suite.expect(SettingsBackupSupport.exportKeys().contains(DefaultsKey.notchTasksTodoistFilter),
+                     "the filter joins the settings backup")
+        suite.expect(!SettingsBackupSupport.exportKeys().contains(DefaultsKey.notchTasksTodoistBaseURL),
+                     "the dev-only base URL never joins the settings backup")
+        suite.expect(SettingsBackupSupport.machineStateKeys
+                     .contains(DefaultsKey.notchTasksTodoistBaseURL),
+                     "the dev-only base URL is pinned as machine-private state")
+    }
+}

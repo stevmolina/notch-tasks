@@ -101,6 +101,14 @@ final class LocalTaskStore: TaskStore {
         lock.unlock()
     }
 
+    /// Drops every task, for the one-time move into Todoist on connect.
+    func removeAll() {
+        lock.lock()
+        tasks.removeAll()
+        saveLocked()
+        lock.unlock()
+    }
+
     private func mutate(id: String, _ change: (inout TaskItem) -> Void) {
         lock.lock()
         if let index = tasks.firstIndex(where: { $0.id == id }) {

@@ -306,6 +306,10 @@ if (( TEST )); then
         Sources/Vorssaint/Core/NotchTasksStrings.swift
         Sources/Vorssaint/Services/Notch/TaskLineParser.swift
         Sources/Vorssaint/Services/Notch/NotchTaskStore.swift
+        Sources/Vorssaint/Services/Notch/TodoistClient.swift
+        Sources/Vorssaint/Services/Notch/TodoistTokenStore.swift
+        Sources/Vorssaint/Services/Notch/TodoistTaskStore.swift
+        Sources/Vorssaint/Services/Notch/NotchTasksModel.swift
         Sources/Vorssaint/Services/Notch/NotchWatchSupport.swift
         Sources/Vorssaint/Core/NotchMascotStrings.swift
         Sources/Vorssaint/Services/Notch/NotchMascotSupport.swift

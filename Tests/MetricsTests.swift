@@ -206,6 +206,10 @@ struct MetricsTests {
                 TaskLineParserTests.run(suite)
                 LocalTaskStoreTests.run(suite)
             }),
+            ("todoist", {
+                TodoistClientTests.run(suite)
+                TodoistTaskStoreTests.run(suite)
+            }),
             ("recording", {
                 RecorderPreparationTests.run(suite)
                 RecorderSampleTimingTests.run(suite)

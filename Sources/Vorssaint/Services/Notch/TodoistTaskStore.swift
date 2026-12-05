@@ -1,0 +1,561 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Vorssaint
+
+import Combine
+import Foundation
+
+/// The Todoist-backed task list: the same tasks as the phone app and the
+/// `td` CLI. Every edit lands locally first so the notch stays instant,
+/// then syncs: creates, closes and reopens wait in an owner-only queue file
+/// and replay in order when the network returns. Polls merge the server
+/// list with pending work, so a just-added or just-closed task never
+/// flickers back. `delete` only hides a row locally; it never deletes on
+/// the server.
+final class TodoistTaskStore: TaskStore {
+    enum SyncState: Equatable {
+        case idle
+        case syncing
+        case offline(pending: Int)
+        case unauthorized
+        case error(String)
+    }
+
+    @Published private(set) var tasks: [TaskItem] = []
+    @Published private(set) var syncState: SyncState = .idle
+
+    private struct PendingOp: Codable {
+        enum Kind: String, Codable {
+            case create, close, reopen
+        }
+        var kind: Kind
+        /// A temporary `todoist-pending-` id for creates, a server id after.
+        var taskID: String
+        /// The create payload; nil for close/reopen.
+        var draft: TodoistClient.Draft?
+    }
+
+    private struct PendingState: Codable {
+        var ops: [PendingOp] = []
+        var hiddenIDs: [String] = []
+        /// Server ids whose close/reopen answered 204 but no poll has shown
+        /// it yet, mapped to the expected checked state.
+        var awaitingChecked: [String: Bool] = [:]
+        /// Server ids created locally that no poll has shown yet, mapped to
+        /// when they were created so stale entries age out.
+        var unconfirmedCreates: [String: Date] = [:]
+        /// Project id to name, for the `#project` detail line and mapping.
+        var projects: [String: String] = [:]
+    }
+
+    private static let tempPrefix = "todoist-pending-"
+
+    private let client: TodoistClient
+    private let defaults: UserDefaults
+    private let calendar: Calendar
+    private let queueURL: URL?
+    private let cacheURL: URL?
+    private let lock = NSLock()
+
+    private var ops: [PendingOp] = []
+    private var hiddenIDs = Set<String>()
+    private var awaitingChecked = [String: Bool]()
+    private var unconfirmedCreates = [String: Date]()
+    private var projectNames = [String: String]()
+    private var refreshing = false
+    private var rateLimitedUntil: Date?
+    /// Mutations kick a refresh on their own. Tests switch this off and
+    /// drive `refresh` explicitly so overlapping refreshes cannot race.
+    private let autoSync: Bool
+
+    static func defaultDirectory() -> URL? {
+        guard let container = PrivateFileStore.containerURL else { return nil }
+        return container.appendingPathComponent("NotchTasks", isDirectory: true)
+    }
+
+    init(token: @escaping () -> String?, session: URLSession = .shared,
+         baseURL: URL? = nil, defaults: UserDefaults = .standard,
+         calendar: Calendar = .current, directory: URL? = defaultDirectory(),
+         autoSync: Bool = true) {
+        self.defaults = defaults
+        self.calendar = calendar
+        self.autoSync = autoSync
+        self.client = TodoistClient(session: session,
+                                    baseURL: baseURL ?? TodoistClient.defaultBaseURL,
+                                    token: token)
+        self.queueURL = directory?.appendingPathComponent("todoist-queue.json")
+        self.cacheURL = directory?.appendingPathComponent("todoist-cache.json")
+        loadQueue()
+        loadCache()
+    }
+
+    // MARK: - TaskStore
+
+    @discardableResult
+    func add(_ parsed: ParsedTaskLine) -> TaskItem {
+        insert(title: parsed.title, due: parsed.due, dueHasTime: parsed.dueHasTime,
+               project: parsed.project, priority: parsed.priority, labels: [])
+    }
+
+    /// A local task moved in when connecting: same path as `add`, without
+    /// kicking a refresh per task. The caller refreshes once afterwards.
+    func importExisting(_ item: TaskItem) {
+        insert(title: item.title, due: item.due, dueHasTime: item.dueHasTime,
+               project: item.project, priority: item.priority, labels: item.labels,
+               kickRefresh: false)
+    }
+
+    @discardableResult
+    private func insert(title: String, due: Date?, dueHasTime: Bool, project: String?,
+                        priority: Int, labels: [String], kickRefresh: Bool = true) -> TaskItem {
+        let (content, projectID) = creationTarget(title: title, project: project)
+        let draft = TodoistClient.Draft(content: content, projectID: projectID, labels: labels,
+                                        priority: Self.apiPriority(userPriority: priority),
+                                        dueDate: Self.dayString(due, hasTime: dueHasTime,
+                                                                calendar: calendar),
+                                        dueDatetime: Self.momentString(due, hasTime: dueHasTime))
+        let item = TaskItem(id: Self.tempID(), title: title, due: due, dueHasTime: dueHasTime,
+                            project: project, priority: priority, labels: labels)
+        lock.lock()
+        tasks.append(item)
+        ops.append(PendingOp(kind: .create, taskID: item.id, draft: draft))
+        saveQueueLocked()
+        lock.unlock()
+        publishSyncIfNeeded()
+        if kickRefresh && autoSync {
+            Task { await self.refresh() }
+        }
+        return item
+    }
+
+    func complete(id: String) {
+        lock.lock()
+        if let index = tasks.firstIndex(where: { $0.id == id }) {
+            tasks[index].completedAt = Date()
+        }
+        // Even a temporary id gets its close: the create replay rewrites
+        // every queued id, so the close lands on the server id.
+        if !ops.contains(where: { $0.kind == .close && $0.taskID == id }) {
+            ops.append(PendingOp(kind: .close, taskID: id, draft: nil))
+            saveQueueLocked()
+        }
+        lock.unlock()
+        publishSyncIfNeeded()
+        if autoSync {
+            Task { await self.refresh() }
+        }
+    }
+
+    func reopen(id: String) {
+        lock.lock()
+        if let index = tasks.firstIndex(where: { $0.id == id }) {
+            tasks[index].completedAt = nil
+        }
+        if !ops.contains(where: { $0.kind == .reopen && $0.taskID == id }) {
+            ops.append(PendingOp(kind: .reopen, taskID: id, draft: nil))
+            saveQueueLocked()
+        }
+        lock.unlock()
+        publishSyncIfNeeded()
+        if autoSync {
+            Task { await self.refresh() }
+        }
+    }
+
+    /// Hides the row locally only. A completed Todoist task stays completed
+    /// on the server; nothing here ever calls the server-side delete. A row
+    /// deleted before its first sync also drops its queued operations, so
+    /// the replay cannot resurrect it.
+    func delete(id: String) {
+        lock.lock()
+        tasks.removeAll { $0.id == id }
+        if id.hasPrefix(Self.tempPrefix) {
+            ops.removeAll { $0.taskID == id }
+        } else {
+            hiddenIDs.insert(id)
+        }
+        saveQueueLocked()
+        lock.unlock()
+    }
+
+    // MARK: - Sync
+
+    var pendingCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return ops.count
+    }
+
+    /// Replays queued work oldest-first, then replaces the list with the
+    /// server's, merged over pending operations and local hides.
+    func refresh() async {
+        let admitted: Bool = withLock {
+            if refreshing { return false }
+            if let until = rateLimitedUntil, until > Date() { return false }
+            refreshing = true
+            return true
+        }
+        guard admitted else { return }
+        defer { withLock { refreshing = false } }
+        publish { $0.syncState = .syncing }
+        await replay()
+        do {
+            let projects = try await client.projects()
+            let remote = try await client.tasks(filter: currentFilter())
+            let items = remote.filter { !$0.checked }.map { self.convert($0) }
+            let remaining: Int = withLock {
+                projectNames = Dictionary(uniqueKeysWithValues: projects.map { ($0.id, $0.name) })
+                saveQueueLocked()
+                saveCacheLocked(items)
+                mergeLocked(server: items)
+                return ops.count
+            }
+            let snapshot = snapshot()
+            publish {
+                $0.tasks = snapshot
+                $0.syncState = remaining == 0 ? .idle : .offline(pending: remaining)
+            }
+        } catch {
+            if case TodoistError.rateLimited(let retryAfter) = error {
+                withLock {
+                    rateLimitedUntil = Date().addingTimeInterval(retryAfter ?? 60)
+                }
+            }
+            let pending = pendingCount
+            publish { $0.syncState = Self.state(for: error, pending: pending) }
+        }
+    }
+
+    private static func state(for error: TodoistError, pending: Int) -> SyncState {
+        switch error {
+        case .unauthorized:
+            return .unauthorized
+        case .offline:
+            return .offline(pending: pending)
+        case .rateLimited:
+            return .error("Rate limited, retrying")
+        case .server(let status):
+            return .error("Sync failed (\(status))")
+        case .decoding:
+            return .error("Sync failed")
+        }
+    }
+
+    private func currentFilter() -> String {
+        defaults.string(forKey: DefaultsKey.notchTasksTodoistFilter)
+            ?? TodoistClient.defaultFilter
+    }
+
+    // MARK: Replay
+
+    private func replay() async {
+        while true {
+            let next: PendingOp? = withLock { ops.first }
+            guard let op = next else { return }
+            do {
+                switch op.kind {
+                case .create:
+                    guard let draft = op.draft else {
+                        dropOp(matching: op)
+                        continue
+                    }
+                    let created = try await client.create(draft)
+                    withLock {
+                        // Queued closes and reopens carry the temporary id;
+                        // the rewrite moves them onto the server id.
+                        rewriteTempLocked(tempID: op.taskID, serverID: created.id)
+                        ops.removeAll {
+                            $0.kind == .create && ($0.taskID == op.taskID || $0.taskID == created.id)
+                        }
+                        unconfirmedCreates[created.id] = Date()
+                        saveQueueLocked()
+                    }
+                case .close:
+                    try await client.close(id: op.taskID)
+                    withLock {
+                        ops.removeAll { $0.kind == .close && $0.taskID == op.taskID }
+                        awaitingChecked[op.taskID] = true
+                        saveQueueLocked()
+                    }
+                case .reopen:
+                    try await client.reopen(id: op.taskID)
+                    withLock {
+                        ops.removeAll { $0.kind == .reopen && $0.taskID == op.taskID }
+                        awaitingChecked[op.taskID] = false
+                        saveQueueLocked()
+                    }
+                }
+            } catch {
+                switch error {
+                case TodoistError.offline, TodoistError.unauthorized:
+                    return
+                case TodoistError.rateLimited(let retryAfter):
+                    withLock {
+                        rateLimitedUntil = Date().addingTimeInterval(retryAfter ?? 60)
+                    }
+                    return
+                case TodoistError.server, TodoistError.decoding:
+                    // The server refused this operation for good: drop it so
+                    // one poisoned entry cannot wedge the queue behind it.
+                    dropOp(matching: op)
+                }
+            }
+        }
+    }
+
+    private func dropOp(matching op: PendingOp) {
+        let remaining: Int = withLock {
+            ops.removeAll { $0.taskID == op.taskID && $0.kind == op.kind }
+            if op.kind == .create {
+                tasks.removeAll { $0.id == op.taskID }
+            } else if op.kind == .close {
+                hiddenIDs.insert(op.taskID)
+            }
+            saveQueueLocked()
+            return ops.count
+        }
+        let snapshot = snapshot()
+        publish {
+            $0.tasks = snapshot
+            if remaining > 0, case .idle = $0.syncState { $0.syncState = .offline(pending: remaining) }
+        }
+    }
+
+    // MARK: Merge
+
+    /// The server list wins, except where local knowledge is newer: rows
+    /// with queued or just-confirmed operations, rows the server has not
+    /// shown yet, and rows the user hid.
+    private func mergeLocked(server: [TaskItem]) {
+        let serverByID = Dictionary(uniqueKeysWithValues: server.map { ($0.id, $0) })
+        // A confirmed operation the server now reflects needs no overlay;
+        // one for a task the server no longer lists is settled too.
+        awaitingChecked = awaitingChecked.filter { id, expected in
+            guard let row = serverByID[id] else { return false }
+            return row.isCompleted != expected
+        }
+        unconfirmedCreates = unconfirmedCreates.filter { serverByID[$0.key] == nil }
+        if unconfirmedCreates.count > 64 {
+            let oldest = unconfirmedCreates.sorted { $0.value < $1.value }
+                .dropFirst(64).map(\.key)
+            for id in oldest { unconfirmedCreates.removeValue(forKey: id) }
+        }
+        let pendingClose = Set(ops.filter { $0.kind == .close }.map(\.taskID))
+        let pendingReopen = Set(ops.filter { $0.kind == .reopen }.map(\.taskID))
+        var kept: [TaskItem] = []
+        for item in server {
+            if hiddenIDs.contains(item.id) { continue }
+            if pendingClose.contains(item.id) || awaitingChecked[item.id] == true { continue }
+            var row = item
+            if pendingReopen.contains(item.id) || awaitingChecked[item.id] == false {
+                row.completedAt = nil
+            }
+            kept.append(row)
+        }
+        for row in tasks where serverByID[row.id] == nil {
+            if row.id.hasPrefix(Self.tempPrefix) {
+                if ops.contains(where: { $0.kind == .create && $0.taskID == row.id }) {
+                    kept.append(row)
+                }
+                continue
+            }
+            if hiddenIDs.contains(row.id) { continue }
+            if unconfirmedCreates[row.id] != nil {
+                kept.append(row)
+                continue
+            }
+            if row.isCompleted {
+                if ops.contains(where: { $0.kind == .close && $0.taskID == row.id })
+                    || awaitingChecked[row.id] == true {
+                    kept.append(row)
+                }
+                continue
+            }
+            if pendingReopen.contains(row.id) || awaitingChecked[row.id] == false {
+                kept.append(row)
+            }
+        }
+        hiddenIDs = hiddenIDs.intersection(serverByID.keys)
+        tasks = kept
+    }
+
+    // MARK: Conversion
+
+    private func convert(_ remote: TodoistClient.Task) -> TaskItem {
+        let (due, hasTime) = Self.parseDue(remote.due, calendar: calendar)
+        return TaskItem(
+            id: remote.id,
+            title: remote.content,
+            due: due,
+            dueHasTime: hasTime,
+            project: remote.projectID.flatMap { projectNames[$0] },
+            priority: Self.userPriority(apiPriority: remote.priority),
+            labels: remote.labels,
+            completedAt: remote.checked ? Date() : nil,
+            createdAt: Self.parseMoment(remote.addedAt) ?? Date())
+    }
+
+    /// A `#project` becomes a project id only when a project with that name
+    /// exists (case-insensitive). Otherwise the task stays in the Inbox and
+    /// the `#word` stays in the content, so nothing is lost.
+    private func creationTarget(title: String, project: String?) -> (content: String, projectID: String?) {
+        guard let project, !project.isEmpty else { return (title, nil) }
+        lock.lock()
+        let match = projectNames.first {
+            $0.value.compare(project, options: .caseInsensitive) == .orderedSame
+        }
+        lock.unlock()
+        if let match { return (title, match.key) }
+        return ("\(title) #\(project)", nil)
+    }
+
+    /// User scale (1 urgent .. 4 default) to API scale (4 urgent .. 1 normal).
+    static func apiPriority(userPriority: Int) -> Int {
+        min(4, max(1, 5 - userPriority))
+    }
+
+    static func userPriority(apiPriority: Int) -> Int {
+        min(4, max(1, 5 - apiPriority))
+    }
+
+    private static func tempID() -> String {
+        tempPrefix + UUID().uuidString
+    }
+
+    private static func dayFormatter(timeZone: TimeZone) -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        formatter.timeZone = timeZone
+        return formatter
+    }
+
+    private static let isoFormatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
+
+    private static let isoFallback: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter
+    }()
+
+    static func dayString(_ date: Date?, hasTime: Bool, calendar: Calendar) -> String? {
+        guard let date, !hasTime else { return nil }
+        return dayFormatter(timeZone: calendar.timeZone).string(from: date)
+    }
+
+    static func momentString(_ date: Date?, hasTime: Bool) -> String? {
+        guard let date, hasTime else { return nil }
+        return isoFormatter.string(from: date)
+    }
+
+    static func parseMoment(_ raw: String?) -> Date? {
+        guard let raw else { return nil }
+        return isoFormatter.date(from: raw) ?? isoFallback.date(from: raw)
+    }
+
+    static func parseDue(_ due: TodoistClient.Due?, calendar: Calendar) -> (Date?, Bool) {
+        guard let due else { return (nil, false) }
+        if let datetime = due.datetime, let moment = parseMoment(datetime) {
+            return (moment, true)
+        }
+        return (dayFormatter(timeZone: calendar.timeZone).date(from: due.date), false)
+    }
+
+    // MARK: Persistence
+
+    private func loadQueue() {
+        guard let queueURL,
+              let data = try? Data(contentsOf: queueURL),
+              let state = try? JSONDecoder().decode(PendingState.self, from: data)
+        else { return }
+        ops = state.ops
+        hiddenIDs = Set(state.hiddenIDs)
+        awaitingChecked = state.awaitingChecked
+        unconfirmedCreates = state.unconfirmedCreates
+        projectNames = state.projects
+    }
+
+    private func saveQueueLocked() {
+        guard let queueURL else { return }
+        let state = PendingState(ops: ops, hiddenIDs: Array(hiddenIDs),
+                                 awaitingChecked: awaitingChecked,
+                                 unconfirmedCreates: unconfirmedCreates,
+                                 projects: projectNames)
+        guard let data = try? JSONEncoder().encode(state) else { return }
+        PrivateFileStore.createDirectory(at: queueURL.deletingLastPathComponent())
+        PrivateFileStore.write(data, to: queueURL)
+    }
+
+    private func loadCache() {
+        guard let cacheURL,
+              let data = try? Data(contentsOf: cacheURL),
+              let items = try? JSONDecoder().decode([TaskItem].self, from: data)
+        else { return }
+        tasks = items
+    }
+
+    private func saveCacheLocked(_ items: [TaskItem]) {
+        guard let cacheURL else { return }
+        guard let data = try? JSONEncoder().encode(items) else { return }
+        PrivateFileStore.createDirectory(at: cacheURL.deletingLastPathComponent())
+        PrivateFileStore.write(data, to: cacheURL)
+    }
+
+    // MARK: Threading
+
+    /// Brief critical sections. Async work never holds the lock across an
+    /// `await`: it snapshots what it needs, suspends, then re-enters here.
+    private func withLock<T>(_ work: () -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return work()
+    }
+
+    private func snapshot() -> [TaskItem] {
+        lock.lock()
+        defer { lock.unlock() }
+        return tasks
+    }
+
+    /// Every `@Published` write goes through here: the store is driven from
+    /// the UI thread and from network callbacks, and publishers must fire on
+    /// the main thread. Tests spin the runloop instead of blocking it, so a
+    /// synchronous hop is always safe.
+    private func publish(_ change: (TodoistTaskStore) -> Void) {
+        if Thread.isMainThread {
+            change(self)
+        } else {
+            DispatchQueue.main.sync { change(self) }
+        }
+    }
+
+    private func rewriteTempLocked(tempID: String, serverID: String) {
+        if let index = tasks.firstIndex(where: { $0.id == tempID }) {
+            tasks[index].id = serverID
+        }
+        for index in ops.indices where ops[index].taskID == tempID {
+            ops[index].taskID = serverID
+        }
+        if let expected = awaitingChecked.removeValue(forKey: tempID) {
+            awaitingChecked[serverID] = expected
+        }
+        if let created = unconfirmedCreates.removeValue(forKey: tempID) {
+            unconfirmedCreates[serverID] = created
+        }
+        if hiddenIDs.remove(tempID) != nil {
+            hiddenIDs.insert(serverID)
+        }
+    }
+
+    private func publishSyncIfNeeded() {
+        let pending = pendingCount
+        publish {
+            if case .idle = $0.syncState, pending > 0 {
+                $0.syncState = .offline(pending: pending)
+            }
+        }
+    }
+}

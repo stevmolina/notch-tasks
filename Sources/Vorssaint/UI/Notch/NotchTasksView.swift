@@ -9,7 +9,7 @@ import SwiftUI
 /// title; below, the open tasks wait under their day. Nothing else to click.
 struct NotchTasksView: View {
     let size: CGSize
-    @ObservedObject private var store = LocalTaskStore.shared
+    @ObservedObject private var model = NotchTasksModel.shared
     @ObservedObject private var l10n = L10n.shared
     @ObservedObject private var service = NotchService.shared
     @Environment(\.notchSettingsPreview) private var preview
@@ -18,7 +18,10 @@ struct NotchTasksView: View {
     @State private var highlighted: String?
     @State private var field = NotchTaskField.Handle()
     @StateObject private var completing = CompletingTasks()
+    /// Shows "Syncing…" only when a sync actually drags on past a second.
+    @State private var syncingLong = false
     private var text: NotchTasksStrings { FeatureStrings.notchTasks(l10n.language) }
+    private var store: any TaskStore { model.store }
 
     /// Tasks tapped done but not yet gone: they read as done until the row fades.
     private final class CompletingTasks: ObservableObject {
@@ -40,6 +43,14 @@ struct NotchTasksView: View {
             TimelineView(.periodic(from: .now, by: 60)) { context in
                 list(now: context.date)
             }
+            if let status = statusText {
+                Text(status)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.white.opacity(0.45))
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.top, 2)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onChange(of: line) { _, typed in
@@ -48,6 +59,18 @@ struct NotchTasksView: View {
         .onAppear {
             guard !preview else { return }
             DispatchQueue.main.async { field.focus() }
+            model.openedTasks()
+        }
+        .onChange(of: model.syncState) { _, state in
+            if state == .syncing {
+                // A quick sync never shows: the line appears only when the
+                // sync is still running a second later.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                    if model.syncState == .syncing { syncingLong = true }
+                }
+            } else {
+                syncingLong = false
+            }
         }
         // The page appears before the island's panel takes the keyboard, so
         // the line also takes it the moment the panel becomes key.
@@ -118,7 +141,7 @@ struct NotchTasksView: View {
     private func add() {
         let parsed = TaskLineParser.parse(line, now: Date(), calendar: calendar)
         guard !parsed.title.isEmpty else { return }
-        store.add(parsed)
+        _ = store.add(parsed)
         line = ""
         DispatchQueue.main.async { field.focus() }
     }
@@ -152,6 +175,24 @@ struct NotchTasksView: View {
             var copy = task
             copy.completedAt = nil
             return copy
+        }
+    }
+
+    /// The quiet one-line sync state at the bottom of the page. Nothing
+    /// shows while the list is local or the sync is idle; a fast sync
+    /// never flashes by either.
+    private var statusText: String? {
+        switch model.syncState {
+        case nil, .idle:
+            return nil
+        case .syncing:
+            return syncingLong ? text.syncing : nil
+        case .offline(let pending):
+            return String(format: text.offlineFormat, locale: .current, pending)
+        case .unauthorized:
+            return text.tokenRejected
+        case .error:
+            return text.syncFailed
         }
     }
 
@@ -256,11 +297,16 @@ struct NotchTasksView: View {
     }
 }
 
-/// The section's switch in Settings: one toggle and what the page does.
+/// The section's switch in Settings: one toggle and what the page does,
+/// plus the Todoist connection that shares the list with the phone app.
 /// A plain Toggle keeps its title out of Settings search, like Watch.
 struct NotchTasksSettingsControls: View {
     @ObservedObject private var l10n = L10n.shared
+    @ObservedObject private var model = NotchTasksModel.shared
     @AppStorage(DefaultsKey.notchTasksEnabled) private var enabled = true
+    @State private var token = ""
+    @State private var busy = false
+    @State private var statusMessage: String?
     private var text: NotchTasksStrings { FeatureStrings.notchTasks(l10n.language) }
 
     var body: some View {
@@ -268,8 +314,49 @@ struct NotchTasksSettingsControls: View {
             Toggle(text.title, isOn: $enabled)
                 .disabled(!AppFeature.notchTasks.isAvailable)
             Text(text.description).font(.caption).foregroundStyle(.secondary)
+            if model.tokenPresent {
+                HStack(spacing: 8) {
+                    Text(text.connected).font(.caption).foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                    Button(text.disconnect) { model.disconnect() }
+                        .buttonStyle(.link)
+                }
+            } else {
+                SecureField(text.tokenPlaceholder, text: $token)
+                    .textFieldStyle(.roundedBorder)
+                    .disabled(busy)
+                    .onSubmit(connect)
+                Text(text.moveNote).font(.caption).foregroundStyle(.secondary)
+                Text(text.tokenHint).font(.caption).foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    Button(text.connect) { connect() }
+                        .disabled(token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || busy)
+                    if busy {
+                        ProgressView().controlSize(.small)
+                    } else if let statusMessage {
+                        Text(statusMessage).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
         }
         .onChange(of: enabled) { NotchService.shared.syncWithPreferences() }
+    }
+
+    private func connect() {
+        let candidate = token
+        busy = true
+        statusMessage = nil
+        Task { @MainActor in
+            do {
+                try await model.connect(token: candidate)
+                token = ""
+            } catch let connectError as NotchTasksModel.ConnectError {
+                statusMessage = connectError == .invalid ? text.tokenRejected : text.syncFailed
+            } catch {
+                statusMessage = text.syncFailed
+            }
+            busy = false
+        }
     }
 }
 
@@ -376,7 +463,7 @@ struct NotchTasksStrip: View {
     /// Where the island draws it: its own strip as of the last update, or
     /// another display's when the island shows on every display.
     var displayGeometry: NotchGeometry? = nil
-    @ObservedObject private var store = LocalTaskStore.shared
+    @ObservedObject private var model = NotchTasksModel.shared
     @ObservedObject private var l10n = L10n.shared
 
     private var geometry: NotchGeometry { displayGeometry ?? service.compactActivityGeometry }
@@ -418,7 +505,7 @@ struct NotchTasksStrip: View {
     }
 
     private func count(now: Date) -> Int {
-        NotchTaskSupport.dueCount(tasks: store.tasks, now: now, calendar: .current)
+        NotchTaskSupport.dueCount(tasks: model.store.tasks, now: now, calendar: .current)
     }
 }
 

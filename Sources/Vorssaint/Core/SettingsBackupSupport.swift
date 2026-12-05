@@ -237,6 +237,9 @@ enum SettingsBackupSupport {
         // A fit measured against one Mac's camera housing would misfit another's.
         DefaultsKey.notchCameraFitWidth,
         DefaultsKey.notchCameraFitHeight,
+        // The dev-only Todoist mock URL names one machine's mock server.
+        // Unregistered, so it never exports; listed here to pin that.
+        DefaultsKey.notchTasksTodoistBaseURL,
     ]
 
     /// The file's content: an envelope with the format version, the app
