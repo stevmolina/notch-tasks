@@ -1626,9 +1626,10 @@ enum Defaults {
         DefaultsKey.notchHoverDelay: NotchSupport.defaultHoverDelay,
         DefaultsKey.notchCloseDelay: NotchSupport.defaultCloseDelay,
         DefaultsKey.notchCloseOnPointerExit: false,
-        DefaultsKey.notchReturnHome: false,
-        DefaultsKey.notchHomeModule: NotchModule.controls.rawValue,
-        DefaultsKey.notchOpensActivity: true,
+        // Notch Tasks: the island opens on the task line, whatever is playing.
+        DefaultsKey.notchReturnHome: true,
+        DefaultsKey.notchHomeModule: NotchModule.tasks.rawValue,
+        DefaultsKey.notchOpensActivity: false,
         DefaultsKey.notchHiddenModules: "",
         DefaultsKey.notchModuleOrder: "",
         DefaultsKey.notchQuickAccessLayout: Data(),

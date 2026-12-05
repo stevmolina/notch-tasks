@@ -11,8 +11,11 @@ struct NotchTasksView: View {
     let size: CGSize
     @ObservedObject private var store = LocalTaskStore.shared
     @ObservedObject private var l10n = L10n.shared
+    @ObservedObject private var service = NotchService.shared
     @Environment(\.notchSettingsPreview) private var preview
     @State private var line = ""
+    /// The task the arrow keys rest on; Return on an empty line ticks it.
+    @State private var highlighted: String?
     @State private var field = NotchTaskField.Handle()
     @StateObject private var completing = CompletingTasks()
     private var text: NotchTasksStrings { FeatureStrings.notchTasks(l10n.language) }
@@ -28,7 +31,8 @@ struct NotchTasksView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             NotchTaskField(text: $line, placeholder: text.addPlaceholder, handle: field,
-                           onSubmit: add, onEscape: { line = "" })
+                           onSubmit: submit, onEscape: { line = ""; highlighted = nil },
+                           onMove: move)
                 .frame(height: 24)
             if !line.trimmingCharacters(in: .whitespaces).isEmpty {
                 previewRow
@@ -38,8 +42,21 @@ struct NotchTasksView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .onChange(of: line) { _, typed in
+            if !typed.isEmpty { highlighted = nil }
+        }
         .onAppear {
             guard !preview else { return }
+            DispatchQueue.main.async { field.focus() }
+        }
+        // The page appears before the island's panel takes the keyboard, so
+        // the line also takes it the moment the panel becomes key.
+        .onChange(of: service.panelIsKey) { _, isKey in
+            guard isKey, !preview else { return }
+            DispatchQueue.main.async { field.focus() }
+        }
+        .onChange(of: service.expanded) { _, expanded in
+            guard expanded, !preview else { return }
             DispatchQueue.main.async { field.focus() }
         }
     }
@@ -72,6 +89,30 @@ struct NotchTasksView: View {
         case .project: return .purple
         case .priority: return .red
         }
+    }
+
+    /// Return adds the typed line, or ticks the highlighted task when the
+    /// line is empty, so the keyboard alone can finish a task.
+    private func submit() {
+        if line.trimmingCharacters(in: .whitespaces).isEmpty,
+           let id = highlighted, let task = store.tasks.first(where: { $0.id == id }) {
+            toggle(task)
+            return
+        }
+        add()
+    }
+
+    /// Down and Up walk the shown tasks, from the line into the list and back.
+    private func move(_ down: Bool) {
+        let ids = NotchTaskSupport.grouped(tasks: shownTasks, now: Date(), calendar: calendar)
+            .flatMap { $0.1 }.map(\.id)
+        guard !ids.isEmpty else { highlighted = nil; return }
+        guard let current = highlighted, let index = ids.firstIndex(of: current) else {
+            highlighted = down ? ids.first : nil
+            return
+        }
+        let next = index + (down ? 1 : -1)
+        highlighted = next < 0 ? nil : ids[min(next, ids.count - 1)]
     }
 
     private func add() {
@@ -129,7 +170,7 @@ struct NotchTasksView: View {
             Button { toggle(task) } label: {
                 Image(systemName: done ? "checkmark.circle.fill" : "circle")
                     .font(.system(size: 15))
-                    .foregroundStyle(done ? .green : .white.opacity(0.5))
+                    .foregroundStyle(done ? .green : circleTint(task.priority))
                     .padding(.top, 1)
             }
             .buttonStyle(.plain)
@@ -149,8 +190,22 @@ struct NotchTasksView: View {
             }
             Spacer(minLength: 0)
         }
+        .padding(.horizontal, 6).padding(.vertical, 3)
+        .background(RoundedRectangle(cornerRadius: 7)
+            .fill(.white.opacity(highlighted == task.id ? 0.08 : 0)))
+        .padding(.horizontal, -6)
         .opacity(done ? 0 : 1)
         .animation(.easeOut(duration: 1.0).delay(0.5), value: done)
+    }
+
+    /// Priority shows only in the circle: red, orange and blue for p1 to p3.
+    private func circleTint(_ priority: Int) -> Color {
+        switch priority {
+        case 1: return .red
+        case 2: return .orange
+        case 3: return .blue
+        default: return .white.opacity(0.5)
+        }
     }
 
     private func toggle(_ task: TaskItem) {
@@ -169,6 +224,7 @@ struct NotchTasksView: View {
                 return
             }
             completing.ids.remove(task.id)
+            if highlighted == task.id { highlighted = nil }
             store.delete(id: task.id)
         }
     }
@@ -179,8 +235,14 @@ struct NotchTasksView: View {
             var word: String
             if calendar.isDateInToday(due) { word = text.today }
             else if calendar.isDateInTomorrow(due) { word = text.tomorrow }
-            else {
+            else if let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: Date()),
+                                                       to: calendar.startOfDay(for: due)).day,
+                    (-6...6).contains(days) {
                 word = due.formatted(Date.FormatStyle.dateTime.weekday(.abbreviated).locale(locale))
+            } else {
+                // A bare weekday a week or more away reads as this week's.
+                word = due.formatted(Date.FormatStyle.dateTime.weekday(.abbreviated).day().month(.abbreviated)
+                    .locale(locale))
             }
             if task.dueHasTime {
                 word += " · " + due.formatted(Date.FormatStyle.dateTime.hour().minute().locale(locale))
@@ -220,11 +282,16 @@ struct NotchTaskField: NSViewRepresentable {
     let handle: Handle
     var onSubmit: () -> Void
     var onEscape: () -> Void
+    var onMove: (Bool) -> Void = { _ in }
 
     final class Handle {
         weak var field: NSTextField?
+        /// The page only exists while Tasks is showing, so the line may hold
+        /// the window's first responder before the panel is key: the typing
+        /// lands here as soon as it is. An editor already on it stays put.
         func focus() {
-            guard let field, let window = field.window, window.isKeyWindow else { return }
+            guard let field, let window = field.window else { return }
+            if let editor = field.currentEditor(), window.firstResponder === editor { return }
             window.makeFirstResponder(field)
         }
     }
@@ -246,9 +313,17 @@ struct NotchTaskField: NSViewRepresentable {
         return field
     }
 
-    func updateNSView(_ field: NSTextField, context _: Context) {
+    func updateNSView(_ field: NSTextField, context: Context) {
         handle.field = field
-        if field.stringValue != text {
+        context.coordinator.text = $text
+        context.coordinator.onSubmit = onSubmit
+        context.coordinator.onEscape = onEscape
+        context.coordinator.onMove = onMove
+        // While typing, the editor is the truth: a render with an older value
+        // would drop a just-typed trailing space. Only a cleared line (after
+        // Return or Esc) is pushed into a field that is being edited.
+        guard field.stringValue != text else { return }
+        if field.currentEditor() == nil || text.isEmpty {
             field.stringValue = text
         }
     }
@@ -261,6 +336,7 @@ struct NotchTaskField: NSViewRepresentable {
         var text: Binding<String>
         var onSubmit: () -> Void
         var onEscape: () -> Void
+        var onMove: (Bool) -> Void = { _ in }
 
         init(text: Binding<String>, onSubmit: @escaping () -> Void, onEscape: @escaping () -> Void) {
             self.text = text
@@ -276,6 +352,10 @@ struct NotchTaskField: NSViewRepresentable {
         func control(_: NSControl, textView _: NSTextView, doCommandBy selector: Selector) -> Bool {
             if selector == #selector(NSResponder.insertNewline(_:)) {
                 onSubmit()
+                return true
+            }
+            if selector == #selector(NSResponder.moveDown(_:)) || selector == #selector(NSResponder.moveUp(_:)) {
+                onMove(selector == #selector(NSResponder.moveDown(_:)))
                 return true
             }
             if selector == #selector(NSResponder.cancelOperation(_:)) {
