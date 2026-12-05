@@ -589,7 +589,10 @@ final class NotchService: ObservableObject {
     /// task waits, Tasks claims no closed-island activity at all, even
     /// with due tasks on the page. Music and agents keep priority.
     var hasTaskActivity: Bool {
-        NotchTaskSupport.isEnabled()
+        // The section owns the claim; unregistered, the legacy claim stands.
+        let claimsIsland = NotchSectionRegistry.shared.activity(for: .tasks) ?? .tasks
+        guard claimsIsland == .tasks else { return false }
+        return NotchTaskSupport.isEnabled()
             && NotchTaskSupport.waitingCount(tasks: NotchTasksModel.shared.store.tasks) > 0
     }
 
@@ -1617,6 +1620,9 @@ final class NotchService: ObservableObject {
         if changesPresentation, destination == .tools, !appPanel, !sections, metric == nil {
             QuickLauncherService.shared.prepareForPresentation()
         }
+        // The open hook: a registered section prepares itself, the way the
+        // launcher does above. Tasks and the scratchpad need nothing.
+        NotchSectionRegistry.shared.onOpen(destination)
         (NSApp.delegate as? AppDelegate)?.closePopover(preservingNotch: true)
         if !expanded, modules.contains(.clipboard) { ClipboardHistoryService.shared.rememberPasteTarget() }
         panel.acceptsKeyFocus = true

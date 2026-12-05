@@ -210,6 +210,7 @@ struct MetricsTests {
                 TodoistClientTests.run(suite)
                 TodoistTaskStoreTests.run(suite)
             }),
+            ("plugins", { NotchPluginTests.run(suite) }),
             ("recording", {
                 RecorderPreparationTests.run(suite)
                 RecorderSampleTimingTests.run(suite)
