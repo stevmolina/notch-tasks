@@ -1621,8 +1621,11 @@ final class NotchService: ObservableObject {
             QuickLauncherService.shared.prepareForPresentation()
         }
         // The open hook: a registered section prepares itself, the way the
-        // launcher does above. Tasks and the scratchpad need nothing.
-        NotchSectionRegistry.shared.onOpen(destination)
+        // launcher does above, and only when its page is about to show.
+        // Tasks and the scratchpad need nothing.
+        if changesPresentation, !appPanel, !sections, metric == nil {
+            NotchSectionRegistry.shared.onOpen(destination)
+        }
         (NSApp.delegate as? AppDelegate)?.closePopover(preservingNotch: true)
         if !expanded, modules.contains(.clipboard) { ClipboardHistoryService.shared.rememberPasteTarget() }
         panel.acceptsKeyFocus = true

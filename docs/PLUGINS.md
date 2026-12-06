@@ -45,10 +45,20 @@ Then register it in `NotchBuiltinSections.register()`:
 NotchSectionRegistry.shared.register(HelloSection())
 ```
 
-That is the whole change. The page, the title, the enable check and the open
-hook resolve through the registry. Keep the new case on the enum, with its
-symbol and shortcut key beside the others, and leave the remaining switches
-alone unless the section needs them.
+The example is a sketch, not compiled: `.greet`, `HelloView` and
+`FeatureStrings.hello` would be yours to add.
+
+The registry carries the page, the title, the enable check and the open
+hook. It does not yet replace every switch on `NotchModule`. A new module
+still needs:
+
+- the enum case, with its symbol and shortcut key beside the others;
+- a case in the remaining exhaustive switches, which the compiler will list
+  for you (`NotchView`, `NotchMirrorView`, `NotchSupport`, `NotchSettings`);
+- for a live closed-island strip, a `NotchCompactActivity` case and its
+  strip view, since strips are still drawn by those switches.
+
+Moving those switches behind the registry is the next step.
 
 ## Closed-island order
 
