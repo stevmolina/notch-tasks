@@ -235,7 +235,8 @@ struct NotchView: View {
             switch activity {
             case .timer: NotchCapsuleTimerStrip(service: service, size: size)
             case .watch: NotchCapsuleWatchStrip(service: service, size: size)
-            case .tasks: NotchCapsuleTasksStrip(service: service, size: size)
+            case .tasks: NotchSectionRegistry.shared.capsuleStrip(for: .tasks, size: size, geometry: nil)
+                ?? AnyView(NotchCapsuleTasksStrip(service: service, size: size))
             case .downloads: NotchCapsuleDownloadStrip(service: service, size: size)
             case .agents: NotchCapsuleAgentStrip(service: service, size: size)
             case .calendar: NotchCapsuleCalendarStrip(service: service, size: size)
@@ -250,7 +251,8 @@ struct NotchView: View {
             switch activity {
             case .timer: NotchTimerStrip(service: service, displayGeometry: geometry)
             case .watch: NotchWatchStrip(service: service, displayGeometry: geometry)
-            case .tasks: NotchTasksStrip(service: service, displayGeometry: geometry)
+            case .tasks: NotchSectionRegistry.shared.hangingStrip(for: .tasks, geometry: geometry)
+                ?? AnyView(NotchTasksStrip(service: service, displayGeometry: geometry))
             case .downloads: NotchDownloadStrip(service: service, displayGeometry: geometry)
             case .agents: NotchAgentStrip(service: service, displayGeometry: geometry)
             case .calendar: NotchCalendarStrip(service: service, displayGeometry: geometry)
@@ -583,10 +585,12 @@ struct NotchView: View {
             // The launcher hands the row its own controls, which a row set
             // here would replace.
             case .tools: QuickLauncherView(notchSize: pageSize)
-            case .scratchpad: NotchScratchpadView(service: service)
+            case .scratchpad: NotchSectionRegistry.shared.page(for: .scratchpad, size: pageSize)
+                ?? AnyView(NotchScratchpadView(service: service))
             case .agents: NotchAgentsView(size: pageSize)
             case .watch: NotchWatchView(size: pageSize)
-            case .tasks: NotchTasksView(size: pageSize)
+            case .tasks: NotchSectionRegistry.shared.page(for: .tasks, size: pageSize)
+                ?? AnyView(NotchTasksView(size: pageSize))
             }
         }
     }
@@ -819,10 +823,12 @@ extension NotchModule: PanelOrderItem {
         case .files: return FeatureStrings.notch(language).files
         case .system: return FeatureStrings.notch(language).system
         case .tools: return FeatureStrings.notch(language).tools
-        case .scratchpad: return FeatureStrings.scratchpad(language).pageTitle
+        case .scratchpad: return NotchSectionRegistry.shared.section(for: .scratchpad)?.title(language)
+            ?? FeatureStrings.scratchpad(language).pageTitle
         case .agents: return FeatureStrings.notchAgents(language).title
         case .watch: return FeatureStrings.notchWatch(language).title
-        case .tasks: return FeatureStrings.notchTasks(language).title
+        case .tasks: return NotchSectionRegistry.shared.section(for: .tasks)?.title(language)
+            ?? FeatureStrings.notchTasks(language).title
         }
     }
 }

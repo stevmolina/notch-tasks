@@ -75,10 +75,12 @@ enum NotchModule: String, CaseIterable, Identifiable {
                 || AppFeature.screenOCR.isAvailable(in: defaults)
                 || AppFeature.colorPicker.isAvailable(in: defaults)
         case .files: return AppFeature.shelf.isAvailable(in: defaults)
-        case .scratchpad: return AppFeature.scratchpad.isAvailable(in: defaults)
+        case .scratchpad: return NotchSectionRegistry.shared.isEnabled(.scratchpad, defaults: defaults)
+            ?? AppFeature.scratchpad.isAvailable(in: defaults)
         case .agents: return AppFeature.notchAgents.isAvailable(in: defaults)
         case .watch: return AppFeature.notchWatch.isAvailable(in: defaults)
-        case .tasks: return AppFeature.notchTasks.isAvailable(in: defaults)
+        case .tasks: return NotchSectionRegistry.shared.isEnabled(.tasks, defaults: defaults)
+            ?? AppFeature.notchTasks.isAvailable(in: defaults)
         case .system:
             return [.monitorCPU, .monitorGPU, .monitorMemory, .monitorNetwork,
                     .monitorDisk, .monitorPower, .fanControl, .connectedDevices].contains { (feature: AppFeature) in
@@ -1834,10 +1836,13 @@ enum NotchSupport {
         let candidates: [(Bool, NotchCompactActivity)] = [
             // Tasks wait behind every live activity: music and agents keep
             // the closed island, and the count shows only when it is free.
+            // The literal stays the full set; the registry owns the order, so
+            // a registered section slots its activity by priority instead of
+            // this list's position.
             (timer, .timer), (watch, .watch), (downloads, .downloads), (agents, .agents),
             (calendar, .calendar), (music, .music), (tasks, .tasks), (keepAwake, .keepAwake)
         ]
-        return candidates.compactMap { $0.0 ? $0.1 : nil }
+        return NotchSectionRegistry.shared.orderedActivities(candidates.compactMap { $0.0 ? $0.1 : nil })
     }
 
     /// Supported, explicit pairs for the activity that keeps its reading

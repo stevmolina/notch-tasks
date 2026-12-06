@@ -560,15 +560,16 @@ struct NotchSettings: View {
                     .padding(.leading, settingsRowTextInset)
             }
         case .scratchpad:
-            destination(FeatureStrings.scratchpad(l10n.language).pageTitle, symbol: "note.text", value: $scratchpad)
+            NotchSectionRegistry.shared.settingsControls(for: .scratchpad)
+                ?? AnyView(destination(FeatureStrings.scratchpad(l10n.language).pageTitle, symbol: "note.text", value: $scratchpad))
         case .agents:
             NotchAgentsSettingsControls()
         case .watch:
             NotchWatchSettingsControls()
                 .toggleStyle(TrailingSwitchToggleStyle())
         case .tasks:
-            NotchTasksSettingsControls()
-                .toggleStyle(TrailingSwitchToggleStyle())
+            NotchSectionRegistry.shared.settingsControls(for: .tasks)
+                ?? AnyView(NotchTasksSettingsControls().toggleStyle(TrailingSwitchToggleStyle()))
         case .mixer, .system, .tools:
             EmptyView()
         }
@@ -1159,5 +1160,22 @@ private struct NotchSilhouetteSample: View {
         .scaleEffect(0.5)
         .frame(width: 200, height: 24)
         .accessibilityHidden(true)
+    }
+}
+
+/// The scratchpad's settings row: where its page sits, on the island or
+/// apart. It owns its preference like the caller's row did, so the section
+/// registry can vend it without a binding from the settings view.
+struct ScratchpadSettingsControls: View {
+    @AppStorage(DefaultsKey.notchScratchpad) private var enabled = true
+    @ObservedObject private var l10n = L10n.shared
+
+    var body: some View {
+        SettingsChoiceRow(symbol: "note.text",
+                          title: FeatureStrings.scratchpad(l10n.language).pageTitle,
+                          selection: $enabled) {
+            Text(FeatureStrings.notch(l10n.language).title).tag(true)
+            Text(FeatureStrings.notchEditor(l10n.language).separate).tag(false)
+        }
     }
 }
