@@ -49,18 +49,8 @@ struct NotchTasksView: View {
             if !line.trimmingCharacters(in: .whitespaces).isEmpty {
                 previewRow
             }
-            waitingBand
-            if NotchTaskSupport.agentWorkingCount(tasks: store.tasks) > 0 {
-                Text(String(format: text.withAgentsFormat, locale: locale,
-                            NotchTaskSupport.agentWorkingCount(tasks: store.tasks)))
-                    .font(.system(size: 11))
-                    .foregroundStyle(.white.opacity(0.45))
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .accessibilityHidden(true)
-            }
             TimelineView(.periodic(from: .now, by: 60)) { context in
-                list(now: context.date)
+                content(now: context.date)
             }
             if let status = statusText {
                 Text(status)
@@ -217,13 +207,52 @@ struct NotchTasksView: View {
         }
     }
 
+    /// The band, the agents line and the list scroll together under the
+    /// fixed task line, so a long list never runs off the island. Arrow
+    /// keys keep the highlighted row in view.
     @ViewBuilder
-    private func list(now: Date) -> some View {
+    private func content(now: Date) -> some View {
         let groups = NotchTaskSupport.grouped(tasks: shownTasks, now: now, calendar: calendar)
-        if groups.isEmpty {
+        let working = NotchTaskSupport.agentWorkingCount(tasks: store.tasks)
+        let waiting = NotchTaskSupport.waiting(tasks: store.tasks)
+        if groups.isEmpty && waiting.isEmpty && working == 0 {
             NotchEmptyView(symbol: NotchModule.tasks.symbol, message: text.empty)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        waitingBand
+                        if working > 0 {
+                            Text(String(format: text.withAgentsFormat, locale: locale, working))
+                                .font(.system(size: 11))
+                                .foregroundStyle(.white.opacity(0.45))
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .accessibilityHidden(true)
+                        }
+                        list(groups, now: now)
+                    }
+                    // Row highlights reach 6 points past the text; keep them
+                    // inside the scroll area's clip.
+                    .padding(.horizontal, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .scrollIndicators(.automatic)
+                .padding(.horizontal, -6)
+                .onChange(of: highlighted) { _, id in
+                    guard let id else { return }
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        proxy.scrollTo(id, anchor: .center)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func list(_ groups: [(NotchTaskSupport.Group, [TaskItem])], now: Date) -> some View {
+        if !groups.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(groups, id: \.0) { group, items in
                     VStack(alignment: .leading, spacing: 5) {
@@ -231,7 +260,7 @@ struct NotchTasksView: View {
                             .foregroundStyle(.white.opacity(0.45))
                             .textCase(.uppercase)
                         ForEach(items) { task in
-                            row(task, now: now)
+                            row(task, now: now).id(task.id)
                         }
                     }
                 }
