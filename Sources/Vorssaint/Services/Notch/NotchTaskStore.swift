@@ -238,6 +238,23 @@ enum NotchTaskSupport {
         waiting(tasks: tasks).count
     }
 
+    static func openCount(tasks: [TaskItem]) -> Int {
+        tasks.reduce(0) { $1.isCompleted ? $0 : $0 + 1 }
+    }
+
+    /// Tasks claims the closed island alone only when something waits on
+    /// Steven. Beside another live activity (music, agents) it also joins
+    /// the picker while any task is open, so the list stays one tap away.
+    static func claimsActivity(tasks: [TaskItem], otherLive: Bool) -> Bool {
+        waitingCount(tasks: tasks) > 0 || (otherLive && openCount(tasks: tasks) > 0)
+    }
+
+    /// The strip reads what waits on Steven, else what is still open.
+    static func stripCount(tasks: [TaskItem]) -> Int {
+        let waiting = waitingCount(tasks: tasks)
+        return waiting > 0 ? waiting : openCount(tasks: tasks)
+    }
+
     static func isEnabled(in defaults: UserDefaults = .standard) -> Bool {
         NotchSupport.isEnabled(in: defaults) && AppFeature.notchTasks.isAvailable(in: defaults)
             && defaults.bool(forKey: DefaultsKey.notchTasksEnabled)

@@ -585,19 +585,21 @@ final class NotchService: ObservableObject {
         NotchWatchSupport.isEnabled() && NotchWatchService.shared.isActive
     }
 
-    /// Only what waits on Steven reaches the closed island: while no
-    /// task waits, Tasks claims no closed-island activity at all, even
-    /// with due tasks on the page. Music and agents keep priority.
+    /// What waits on Steven reaches the closed island on its own. While
+    /// nothing waits, Tasks only joins the picker beside another live
+    /// activity, so it never takes an idle island. Music and agents keep
+    /// priority either way.
     var hasTaskActivity: Bool {
         // The section owns the claim; unregistered, the legacy claim stands.
         let claimsIsland = NotchSectionRegistry.shared.activity(for: .tasks) ?? .tasks
-        guard claimsIsland == .tasks else { return false }
-        return NotchTaskSupport.isEnabled()
-            && NotchTaskSupport.waitingCount(tasks: NotchTasksModel.shared.store.tasks) > 0
+        guard claimsIsland == .tasks, NotchTaskSupport.isEnabled() else { return false }
+        let otherLive = hasTimerActivity || hasWatchActivity || hasDownloadActivity
+            || hasAgentActivity || hasCalendarActivity || hasMusicActivity
+        return NotchTaskSupport.claimsActivity(tasks: NotchTasksModel.shared.store.tasks, otherLive: otherLive)
     }
 
     var taskStripCount: Int {
-        NotchTaskSupport.waitingCount(tasks: NotchTasksModel.shared.store.tasks)
+        NotchTaskSupport.stripCount(tasks: NotchTasksModel.shared.store.tasks)
     }
 
     var hasDownloadActivity: Bool {

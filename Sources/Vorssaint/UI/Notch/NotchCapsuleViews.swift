@@ -584,7 +584,7 @@ struct NotchCapsuleTasksStrip: View {
                     .font(.system(size: CapsuleLayout.symbolSize, weight: .medium))
                     .foregroundStyle(NotchTasksStrip.tint)
                     .frame(width: CapsuleLayout.symbolWidth)
-                Text("\(NotchTaskSupport.waitingCount(tasks: model.store.tasks))")
+                Text("\(NotchTaskSupport.stripCount(tasks: model.store.tasks))")
                     .font(Font(CapsuleLayout.levelFont as CTFont))
                     .lineLimit(1).truncationMode(.tail)
             }

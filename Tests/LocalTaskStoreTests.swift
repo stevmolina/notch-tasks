@@ -113,6 +113,20 @@ enum LocalTaskStoreTests {
                      "the band holds open waiting tasks only")
         suite.expect(NotchTaskSupport.waitingCount(tasks: mixed) == 1,
                      "the closed island counts waiting tasks only")
+        let idle = [plain, TaskItem(title: "Done", completedAt: now)]
+        suite.expect(NotchTaskSupport.stripCount(tasks: mixed) == 1,
+                     "the strip reads waiting tasks first")
+        suite.expect(NotchTaskSupport.stripCount(tasks: idle) == 1,
+                     "with nothing waiting the strip reads open tasks")
+        suite.expect(!NotchTaskSupport.claimsActivity(tasks: idle, otherLive: false),
+                     "an idle island stays free while nothing waits")
+        suite.expect(NotchTaskSupport.claimsActivity(tasks: idle, otherLive: true),
+                     "beside music or agents Tasks joins the picker")
+        suite.expect(!NotchTaskSupport.claimsActivity(tasks: [TaskItem(title: "Done", completedAt: now)],
+                                                      otherLive: true),
+                     "no open task, no picker entry")
+        suite.expect(NotchTaskSupport.claimsActivity(tasks: mixed, otherLive: false),
+                     "a waiting task claims the island alone")
         suite.expect(NotchTaskSupport.agentWorkingCount(tasks: mixed) == 1,
                      "the quiet line counts working tasks with an owner")
         suite.expect(NotchTaskSupport.mainList(tasks: mixed).map(\.title) == ["Milk"],
