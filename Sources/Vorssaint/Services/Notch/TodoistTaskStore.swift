@@ -230,7 +230,9 @@ final class TodoistTaskStore: TaskStore {
             let ids = items.map(\.id)
             guard let index = ids.firstIndex(of: resolved) else { continue }
             let neighbor = index + (up ? -1 : 1)
-            guard ids.indices.contains(neighbor) else { return }
+            guard ids.indices.contains(neighbor),
+                  NotchTaskSupport.sameDay(items[index], items[neighbor], calendar: calendar)
+            else { return }
             orderStore.swap(resolved, ids[neighbor])
             publishItems()
             return

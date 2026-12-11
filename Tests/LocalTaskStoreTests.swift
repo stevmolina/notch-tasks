@@ -142,6 +142,19 @@ enum LocalTaskStoreTests {
         suite.expect(ordered.first?.1.map(\.title) == ["c", "a", "b"],
                      "grouped sorts by manual order first, then the current rules")
 
+        let start = calendar.startOfDay(for: now)
+        let inTwo = calendar.date(byAdding: .day, value: 2, to: start)!
+        let inFive = calendar.date(byAdding: .day, value: 5, to: start)!
+        let soon = TaskItem(title: "soon", due: inTwo)
+        let far = TaskItem(title: "far", due: inFive)
+        let laterGroups = NotchTaskSupport.grouped(tasks: [soon, far], now: now, calendar: calendar,
+                                                   orders: [far.id: 1, soon.id: 2])
+        suite.expect(laterGroups.first?.1.map(\.title) == ["soon", "far"],
+                     "across days the date wins over the manual order")
+        suite.expect(!NotchTaskSupport.sameDay(soon, far, calendar: calendar)
+                     && NotchTaskSupport.sameDay(first, second, calendar: calendar),
+                     "rows swap only on the same day or both without a date")
+
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("com.vorssaint.tests.order-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }

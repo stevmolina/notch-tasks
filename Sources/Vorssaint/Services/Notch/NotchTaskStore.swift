@@ -220,7 +220,9 @@ final class LocalTaskStore: TaskStore {
             let ids = items.map(\.id)
             guard let index = ids.firstIndex(of: id) else { continue }
             let neighbor = index + (up ? -1 : 1)
-            guard ids.indices.contains(neighbor) else { return }
+            guard ids.indices.contains(neighbor),
+                  NotchTaskSupport.sameDay(items[index], items[neighbor], calendar: calendar)
+            else { return }
             orderStore.swap(id, ids[neighbor])
             objectWillChange.send()
             return
@@ -319,9 +321,9 @@ enum NotchTaskSupport {
     }
 
     /// Open tasks grouped for the page: overdue first, then today, later,
-    /// and what has no date. Each group runs earliest due first. A manual
-    /// order wins when set: rows with a position sort by it first, and a
-    /// row without one sorts after every row with one.
+    /// and what has no date. Each group runs earliest day first; inside one
+    /// day (or among the dateless) the manual order wins when set, and a
+    /// row without a position sorts after every row with one.
     static func grouped(tasks: [TaskItem], now: Date,
                         calendar: Calendar,
                         orders: [String: Int] = [:]) -> [(Group, [TaskItem])] {
@@ -342,6 +344,11 @@ enum NotchTaskSupport {
         }
         func ordered(_ items: [TaskItem]) -> [TaskItem] {
             items.sorted {
+                let leftDay = $0.due.map(calendar.startOfDay(for:))
+                let rightDay = $1.due.map(calendar.startOfDay(for:))
+                if leftDay != rightDay {
+                    return (leftDay ?? .distantFuture) < (rightDay ?? .distantFuture)
+                }
                 let left = orders[$0.id]
                 let right = orders[$1.id]
                 if left != right { return (left ?? .max) < (right ?? .max) }
@@ -352,6 +359,16 @@ enum NotchTaskSupport {
         }
         return [(.overdue, ordered(overdue)), (.today, ordered(today)),
                 (.later, ordered(later)), (.noDate, ordered(noDate))].filter { !$0.1.isEmpty }
+    }
+
+    /// Two rows can swap places only on the same day, or both without a
+    /// date: across days the date decides the order.
+    static func sameDay(_ first: TaskItem, _ second: TaskItem, calendar: Calendar) -> Bool {
+        switch (first.due, second.due) {
+        case (nil, nil): return true
+        case let (left?, right?): return calendar.isDate(left, inSameDayAs: right)
+        default: return false
+        }
     }
 
     /// Open tasks waiting on Steven: owned with `state:waiting`, earliest

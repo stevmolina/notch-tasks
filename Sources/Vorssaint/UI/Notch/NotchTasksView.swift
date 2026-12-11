@@ -334,8 +334,10 @@ struct NotchTasksView: View {
             strings: text,
             calendar: calendar,
             dateOptions: dateOptions(now: Date()),
-            canMoveUp: (position ?? 0) > 0,
-            canMoveDown: position.map { $0 < ids.count - 1 } ?? false,
+            canMoveUp: position.map { $0 > 0
+                && NotchTaskSupport.sameDay(group[$0 - 1], task, calendar: calendar) } ?? false,
+            canMoveDown: position.map { $0 < ids.count - 1
+                && NotchTaskSupport.sameDay(group[$0 + 1], task, calendar: calendar) } ?? false,
             isEditing: editingID == task.id,
             editText: $editText,
             editField: editField,
@@ -540,7 +542,8 @@ private struct TaskRow: View {
             if isEditing {
                 NotchTaskField(text: editText, placeholder: strings.rowEdit,
                                handle: editField,
-                               onSubmit: onSaveEdit, onEscape: onCancelEdit)
+                               onSubmit: onSaveEdit, onEscape: onCancelEdit,
+                               autofocus: true)
                     .frame(height: 22)
             } else {
                 VStack(alignment: .leading, spacing: 2) {
@@ -572,7 +575,40 @@ private struct TaskRow: View {
         .padding(.horizontal, -6)
         .opacity(done ? 0 : 1)
         .animation(.easeOut(duration: 1.0).delay(0.5), value: done)
-        .onHover { hovering = $0 }
+        .background(RowHoverTracker { hovering = $0 })
+    }
+}
+
+/// Hover for a row inside the island. The panel never activates the app,
+/// and SwiftUI's onHover only tracks in the active app, so an always-on
+/// tracking area reports enter and exit instead. It never takes clicks.
+private struct RowHoverTracker: NSViewRepresentable {
+    var onChange: (Bool) -> Void
+
+    func makeNSView(context _: Context) -> TrackingView {
+        let view = TrackingView()
+        view.onChange = onChange
+        return view
+    }
+
+    func updateNSView(_ view: TrackingView, context _: Context) {
+        view.onChange = onChange
+    }
+
+    final class TrackingView: NSView {
+        var onChange: (Bool) -> Void = { _ in }
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            trackingAreas.forEach(removeTrackingArea)
+            addTrackingArea(NSTrackingArea(rect: .zero,
+                                           options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                                           owner: self, userInfo: nil))
+        }
+
+        override func mouseEntered(with _: NSEvent) { onChange(true) }
+        override func mouseExited(with _: NSEvent) { onChange(false) }
+        override func hitTest(_: NSPoint) -> NSView? { nil }
     }
 }
 
@@ -628,6 +664,7 @@ private struct TaskRowMenuButton: NSViewRepresentable {
 
         @objc func show(_ sender: NSButton) {
             let menu = NSMenu()
+            menu.autoenablesItems = false
             menu.addItem(item(actions.strings.rowEdit, #selector(runEdit)))
             let dateSub = NSMenu()
             for (index, option) in actions.dateOptions.enumerated() {
@@ -783,6 +820,25 @@ struct NotchTaskField: NSViewRepresentable {
     var onEscape: () -> Void
     var onMove: (Bool) -> Void = { _ in }
     var onOptionMove: ((Bool) -> Void)? = nil
+    /// Takes the keyboard as soon as the field lands in the window, for the
+    /// inline edit field that appears in place of a row.
+    var autofocus = false
+
+    /// A field that can take the keyboard the moment it joins a window:
+    /// focusing from the view before that lands nowhere.
+    final class FocusingField: NSTextField {
+        var autofocus = false
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard autofocus, let window else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.window === window else { return }
+                window.makeFirstResponder(self)
+                self.currentEditor()?.selectAll(nil)
+            }
+        }
+    }
 
     final class Handle {
         weak var field: NSTextField?
@@ -797,7 +853,8 @@ struct NotchTaskField: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> NSTextField {
-        let field = NSTextField()
+        let field = FocusingField()
+        field.autofocus = autofocus
         field.isBezeled = false
         field.isBordered = false
         field.drawsBackground = false
@@ -864,6 +921,16 @@ struct NotchTaskField: NSViewRepresentable {
                 } else {
                     onMove(down)
                 }
+                return true
+            }
+            // Option+Down and Option+Up reach the field as paragraph moves.
+            let optionDown: [Selector] = [#selector(NSResponder.moveToEndOfParagraph(_:)),
+                                          #selector(NSResponder.moveParagraphForwardAndModifySelection(_:))]
+            let optionUp: [Selector] = [#selector(NSResponder.moveToBeginningOfParagraph(_:)),
+                                        #selector(NSResponder.moveParagraphBackwardAndModifySelection(_:))]
+            if let optionMove = onOptionMove,
+               optionDown.contains(selector) || optionUp.contains(selector) {
+                optionMove(optionDown.contains(selector))
                 return true
             }
             if selector == #selector(NSResponder.cancelOperation(_:)) {
