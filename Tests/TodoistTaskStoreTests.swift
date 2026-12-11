@@ -102,6 +102,12 @@ enum TodoistTaskStoreTests {
         approveFlow(suite)
         refusedApprovalPostsNoComment(suite)
         addCarriesOwnerLabels(suite)
+        datelessAddDefaultsToday(suite)
+        updateQueuesAndReplays(suite)
+        updateTempIDRewrites(suite)
+        staleServerCopyKeepsPendingEdit(suite)
+        removeDeletesOnServer(suite)
+        manualOrderSurvivesRelaunch(suite)
     }
 
     /// A 503 is a passing fault: the queued create stays, its row stays,
@@ -720,6 +726,251 @@ enum TodoistTaskStoreTests {
         suite.expect(store.pendingCount == 0
                      && TodoistStubURLProtocol.recorded.count == recorded,
                      "approving a task that no longer waits queues nothing")
+    }
+
+    /// A dateless add defaults to today, so Todoist gets due_date.
+    static func datelessAddDefaultsToday(_ suite: TestSuite) {
+        TodoistStubURLProtocol.reset()
+        TodoistStubURLProtocol.enqueue { recorded in
+            switch (recorded.method, recorded.url.path) {
+            case ("GET", "/api/v1/projects"):
+                return json(200, ["results": [], "next_cursor": NSNull()])
+            case ("POST", "/api/v1/tasks"):
+                return json(200, taskJSON(id: "srv-t", content: "Milk"))
+            case ("GET", "/api/v1/tasks/filter"):
+                return json(200, ["results": [], "next_cursor": NSNull()])
+            default:
+                return json(404, nil)
+            }
+        }
+        let (store, _) = makeStore()
+        let item = store.add(parsed("Buy milk"))
+        let today = utc.startOfDay(for: Date())
+        suite.expect(item.due == today && item.dueHasTime == false,
+                     "a dateless Todoist add defaults to the start of today")
+        runAsync { await store.refresh() }
+        waitUntil { store.pendingCount == 0 }
+        let body = TodoistStubURLProtocol.recorded
+            .filter { $0.method == "POST" && $0.url.path == "/api/v1/tasks" }
+            .compactMap(\.body).compactMap {
+                try? JSONSerialization.jsonObject(with: $0) as? [String: Any]
+            }.first
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        formatter.timeZone = utc.timeZone
+        suite.expect(body?["due_date"] as? String == formatter.string(from: today)
+                     && body?["due_datetime"] == nil,
+                     "the create posts due_date for today")
+    }
+
+    /// Updating rewrites the row locally at once and replays one coalesced
+    /// `update` op behind it, with the edited fields in the body.
+    static func updateQueuesAndReplays(_ suite: TestSuite) {
+        TodoistStubURLProtocol.reset()
+        var online = false
+        TodoistStubURLProtocol.enqueue { recorded in
+            guard online else { throw URLError(.notConnectedToInternet) }
+            switch (recorded.method, recorded.url.path) {
+            case ("GET", "/api/v1/projects"):
+                return json(200, ["results": [], "next_cursor": NSNull()])
+            case ("POST", "/api/v1/tasks"):
+                return json(200, taskJSON(id: "srv-u", content: "Original"))
+            case ("POST", "/api/v1/tasks/srv-u"):
+                return json(200, taskJSON(id: "srv-u", content: "Renamed", priority: 4,
+                                         due: ["date": "2026-12-04", "is_recurring": false]))
+            case ("GET", "/api/v1/tasks/filter"):
+                return json(200, ["results": [], "next_cursor": NSNull()])
+            default:
+                return json(404, nil)
+            }
+        }
+        let (store, _) = makeStore()
+        let item = store.add(parsed("Original task"))
+        store.update(id: item.id, with: parsed("Renamed fri p1"))
+        suite.expect(store.tasks.first?.title == "Renamed"
+                     && store.tasks.first?.priority == 1,
+                     "updating rewrites the row locally right away")
+        store.update(id: "missing", with: parsed("Nothing"))
+        suite.expect(store.pendingCount == 2,
+                     "a create plus one edit queues two operations; unknown ids queue nothing")
+        online = true
+        runAsync { await store.refresh() }
+        waitUntil { store.pendingCount == 0 }
+        let updates = TodoistStubURLProtocol.recorded
+            .filter { $0.method == "POST" && $0.url.path == "/api/v1/tasks/srv-u" }
+        suite.expect(updates.count == 1,
+                     "one edit replays as one update, coalesced")
+        let body = updates.first?.body.flatMap {
+            try? JSONSerialization.jsonObject(with: $0) as? [String: Any]
+        }
+        suite.expect(body?["content"] as? String == "Renamed"
+                     && body?["priority"] as? Int == 4
+                     && body?["due_date"] as? String == "2026-12-04"
+                     && body?["due_datetime"] == nil,
+                     "the update posts the edited content, priority and due date")
+        suite.expect(!TodoistStubURLProtocol.recorded.contains {
+            $0.url.path.contains("todoist-pending-")
+        }, "no request ever carries a temporary id")
+    }
+
+    /// An edit made before the first sync still lands on the server id.
+    static func updateTempIDRewrites(_ suite: TestSuite) {
+        TodoistStubURLProtocol.reset()
+        TodoistStubURLProtocol.enqueue { recorded in
+            switch (recorded.method, recorded.url.path) {
+            case ("GET", "/api/v1/projects"):
+                return json(200, ["results": [], "next_cursor": NSNull()])
+            case ("POST", "/api/v1/tasks"):
+                return json(200, taskJSON(id: "srv-n", content: "Edited"))
+            case ("POST", "/api/v1/tasks/srv-n"):
+                return json(200, taskJSON(id: "srv-n", content: "Edited"))
+            case ("GET", "/api/v1/tasks/filter"):
+                return json(200, ["results": [], "next_cursor": NSNull()])
+            default:
+                return json(404, nil)
+            }
+        }
+        let (store, _) = makeStore()
+        let item = store.add(parsed("Draft"))
+        store.update(id: item.id, with: parsed("Edited"))
+        runAsync { await store.refresh() }
+        waitUntil { store.pendingCount == 0 }
+        let paths = TodoistStubURLProtocol.recorded.map { $0.method + " " + $0.url.path }
+        suite.expect(paths.contains("POST /api/v1/tasks/srv-n"),
+                     "an edit on a temporary id lands on the server id")
+        suite.expect(store.tasks.first?.id == "srv-n"
+                     && store.tasks.first?.title == "Edited",
+                     "the row keeps the edited title on the server id")
+    }
+
+    /// While an edit waits in the queue, a poll showing the stale server
+    /// copy keeps the local edit instead of overwriting it.
+    static func staleServerCopyKeepsPendingEdit(_ suite: TestSuite) {
+        TodoistStubURLProtocol.reset()
+        let stale = taskJSON(id: "srv-e", content: "Old", priority: 1,
+                             due: ["date": "2026-12-03", "is_recurring": false])
+        var postsOnline = false
+        TodoistStubURLProtocol.enqueue { recorded in
+            switch (recorded.method, recorded.url.path) {
+            case ("GET", "/api/v1/projects"):
+                return json(200, ["results": [], "next_cursor": NSNull()])
+            case ("GET", "/api/v1/tasks/filter"):
+                return json(200, ["results": [stale], "next_cursor": NSNull()])
+            case ("POST", "/api/v1/tasks/srv-e"):
+                guard postsOnline else { throw URLError(.notConnectedToInternet) }
+                return json(200, taskJSON(id: "srv-e", content: "New"))
+            default:
+                return json(404, nil)
+            }
+        }
+        let (store, _) = makeStore()
+        runAsync { await store.refresh() }
+        waitUntil { store.tasks.contains(where: { $0.id == "srv-e" }) }
+        store.update(id: "srv-e", with: parsed("New tomorrow p2"))
+        runAsync { await store.refresh() }
+        waitUntil { store.pendingCount == 1 }
+        let row = store.tasks.first(where: { $0.id == "srv-e" })
+        suite.expect(row?.title == "New" && row?.priority == 2
+                     && row?.due == utc.date(from: DateComponents(year: 2026, month: 12, day: 3)),
+                     "a pending edit survives the poll showing the stale server copy")
+        postsOnline = true
+        runAsync { await store.refresh() }
+        waitUntil { store.pendingCount == 0 }
+        let body = TodoistStubURLProtocol.recorded
+            .filter { $0.method == "POST" && $0.url.path == "/api/v1/tasks/srv-e" }
+            .compactMap(\.body).compactMap {
+                try? JSONSerialization.jsonObject(with: $0) as? [String: Any]
+            }.first
+        suite.expect(body?["content"] as? String == "New"
+                     && body?["priority"] as? Int == 3
+                     && body?["due_date"] as? String == "2026-12-03",
+                     "the queued edit posts the edited fields once online")
+    }
+
+    /// Removing really deletes on the server through the queue, unlike
+    /// `delete`, which only hides. A temp id drops its queued work with
+    /// no network at all.
+    static func removeDeletesOnServer(_ suite: TestSuite) {
+        TodoistStubURLProtocol.reset()
+        TodoistStubURLProtocol.enqueue { recorded in
+            switch (recorded.method, recorded.url.path) {
+            case ("GET", "/api/v1/projects"):
+                return json(200, ["results": [], "next_cursor": NSNull()])
+            case ("GET", "/api/v1/tasks/filter"):
+                return json(200, ["results": [], "next_cursor": NSNull()])
+            case ("DELETE", "/api/v1/tasks/srv-d"):
+                return json(204, nil)
+            default:
+                return json(404, nil)
+            }
+        }
+        let (store, _) = makeStore()
+        runAsync { await store.refresh() }
+        store.remove(id: "srv-d")
+        suite.expect(!store.tasks.contains(where: { $0.id == "srv-d" }),
+                     "removing drops the row locally right away")
+        runAsync { await store.refresh() }
+        waitUntil { store.pendingCount == 0 }
+        let paths = TodoistStubURLProtocol.recorded.map { $0.method + " " + $0.url.path }
+        suite.expect(paths.contains("DELETE /api/v1/tasks/srv-d"),
+                     "removing deletes the task on the server")
+        runAsync { await store.refresh() }
+        suite.expect(!store.tasks.contains(where: { $0.id == "srv-d" }),
+                     "the removed row never comes back")
+
+        TodoistStubURLProtocol.reset()
+        TodoistStubURLProtocol.enqueue { _ in throw URLError(.notConnectedToInternet) }
+        let (offline, _) = makeStore()
+        let draft = offline.add(parsed("Never sent"))
+        offline.remove(id: draft.id)
+        suite.expect(offline.pendingCount == 0 && offline.tasks.isEmpty,
+                     "removing a temporary id drops its queued work with no network")
+        let deletes = TodoistStubURLProtocol.recorded.filter { $0.method == "DELETE" }
+        suite.expect(deletes.isEmpty, "no delete goes out for a task that never synced")
+    }
+
+    /// Manual positions persist across a relaunch and survive Todoist polls.
+    static func manualOrderSurvivesRelaunch(_ suite: TestSuite) {
+        TodoistStubURLProtocol.reset()
+        var listed: [[String: Any]] = []
+        TodoistStubURLProtocol.enqueue { recorded in
+            switch (recorded.method, recorded.url.path) {
+            case ("GET", "/api/v1/projects"):
+                return json(200, ["results": [], "next_cursor": NSNull()])
+            case ("POST", "/api/v1/tasks"):
+                let row = taskJSON(id: "srv-o\(listed.count)",
+                                   content: "Task \(listed.count)")
+                listed.append(row)
+                return json(200, row)
+            case ("GET", "/api/v1/tasks/filter"):
+                return json(200, ["results": listed, "next_cursor": NSNull()])
+            default:
+                return json(404, nil)
+            }
+        }
+        let directory = tempDir()
+        let (store, _) = makeStore(directory: directory)
+        _ = store.add(parsed("First"))
+        let second = store.add(parsed("Second"))
+        func shown(_ store: TodoistTaskStore) -> [TaskItem] {
+            NotchTaskSupport.grouped(tasks: store.tasks, now: Date(), calendar: utc,
+                                     orders: store.manualOrder).flatMap { $0.1 }
+        }
+        func ids(_ store: TodoistTaskStore) -> [String] { shown(store).map(\.id) }
+        store.move(id: second.id, up: true)
+        suite.expect(shown(store).map(\.title) == ["Second", "First"],
+                     "moving up swaps with the row above")
+        runAsync { await store.refresh() }
+        waitUntil { store.pendingCount == 0 }
+        suite.expect(ids(store) == ["srv-o1", "srv-o0"],
+                     "the order follows the id rewrite onto the server ids")
+        let revived = TodoistTaskStore(token: { "secret" }, session: stubSession(),
+                                       baseURL: URL(string: "https://todoist.example/api/v1")!,
+                                       defaults: isolatedDefaults(), calendar: utc,
+                                       directory: directory, autoSync: false)
+        suite.expect(ids(revived) == ["srv-o1", "srv-o0"],
+                     "the manual order survives a relaunch and the id rewrite")
     }
 
     /// A `have <agent>` line posts the stripped title with owner labels.

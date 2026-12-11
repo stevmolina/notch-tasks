@@ -40,6 +40,8 @@ struct TaskItem: Codable, Identifiable, Equatable {
 /// Todoist-backed store can plug in later without touching the island.
 protocol TaskStore: AnyObject, ObservableObject {
     var tasks: [TaskItem] { get }
+    /// Manual positions keyed by task id, for the row menu's move commands.
+    var manualOrder: [String: Int] { get }
     func add(_ parsed: ParsedTaskLine) -> TaskItem
     func complete(id: String)
     func reopen(id: String)
@@ -47,6 +49,101 @@ protocol TaskStore: AnyObject, ObservableObject {
     /// Approves a task waiting on Steven: `state:waiting` becomes
     /// `state:done`. The Todoist store also posts an approval comment.
     func approve(id: String)
+    /// Rewrites a row from an edited line: title, due, project and
+    /// priority. Clearing the date leaves the task with no date.
+    /// Labels stay as they are.
+    func update(id: String, with parsed: ParsedTaskLine)
+    /// Removes a row for good. The Todoist store really deletes it on
+    /// the server through the queue, unlike `delete` which only hides.
+    func remove(id: String)
+    /// Moves a row one step up or down inside its group. A no-op at the
+    /// group's edge.
+    func move(id: String, up: Bool)
+}
+
+/// Manual positions for the move commands, as a small id to order map
+/// in the same container folder as the tasks. Both stores share the
+/// shape so the order survives restarts and Todoist polls. Unknown ids
+/// take the next number, so a new task lands at the bottom of its group.
+final class TaskOrderStore {
+    private var order: [String: Int] = [:]
+    private let fileURL: URL?
+    private let lock = NSLock()
+
+    init(directory: URL?) {
+        self.fileURL = directory?.appendingPathComponent("task-order.json", isDirectory: false)
+        load()
+    }
+
+    /// The current map, for the grouped sort.
+    func current() -> [String: Int] {
+        lock.lock()
+        defer { lock.unlock() }
+        return order
+    }
+
+    /// Hands every unknown id the next number, in the order given.
+    func ensure(ids: [String]) {
+        lock.lock()
+        var next = (order.values.max() ?? 0) + 1
+        var changed = false
+        for id in ids where order[id] == nil {
+            order[id] = next
+            next += 1
+            changed = true
+        }
+        if changed { saveLocked() }
+        lock.unlock()
+    }
+
+    /// Swaps two rows' positions. Both must already have one.
+    func swap(_ first: String, _ second: String) {
+        lock.lock()
+        if let a = order[first], let b = order[second] {
+            order[first] = b
+            order[second] = a
+            saveLocked()
+        }
+        lock.unlock()
+    }
+
+    func forget(id: String) {
+        lock.lock()
+        if order.removeValue(forKey: id) != nil { saveLocked() }
+        lock.unlock()
+    }
+
+    /// A temporary id becomes its server id, keeping its position.
+    func rewrite(old: String, new: String) {
+        lock.lock()
+        if let value = order.removeValue(forKey: old) {
+            order[new] = value
+            saveLocked()
+        }
+        lock.unlock()
+    }
+
+    func removeAll() {
+        lock.lock()
+        order.removeAll()
+        lock.unlock()
+        if let fileURL { try? FileManager.default.removeItem(at: fileURL) }
+    }
+
+    private func load() {
+        guard let fileURL,
+              let data = try? Data(contentsOf: fileURL),
+              let decoded = try? JSONDecoder().decode([String: Int].self, from: data)
+        else { return }
+        order = decoded
+    }
+
+    private func saveLocked() {
+        guard let fileURL else { return }
+        PrivateFileStore.createDirectory(at: fileURL.deletingLastPathComponent())
+        guard let data = try? JSONEncoder().encode(order) else { return }
+        PrivateFileStore.write(data, to: fileURL)
+    }
 }
 
 /// The tasks on this Mac, as JSON in the app's Application Support
@@ -60,16 +157,24 @@ final class LocalTaskStore: TaskStore {
 
     private let fileURL: URL?
     private let lock = NSLock()
+    private let orderStore: TaskOrderStore
+    private let calendar: Calendar
+
+    var manualOrder: [String: Int] { orderStore.current() }
 
     /// The shared store reads the app's container. Tests pass their own
     /// directory instead; an explicit nil keeps everything in memory.
     init() {
         self.fileURL = Self.defaultFileURL
+        self.calendar = .current
+        self.orderStore = TaskOrderStore(directory: Self.defaultFileURL?.deletingLastPathComponent())
         load()
     }
 
-    init(fileURL: URL?) {
+    init(fileURL: URL?, calendar: Calendar = .current) {
         self.fileURL = fileURL
+        self.calendar = calendar
+        self.orderStore = TaskOrderStore(directory: fileURL?.deletingLastPathComponent())
         load()
     }
 
@@ -81,13 +186,47 @@ final class LocalTaskStore: TaskStore {
     @discardableResult
     func add(_ parsed: ParsedTaskLine) -> TaskItem {
         let labels = parsed.owner.map(TaskAgentLabels.workingLabels(owner:)) ?? []
-        let item = TaskItem(title: parsed.title, due: parsed.due, dueHasTime: parsed.dueHasTime,
+        // A line with no date means today: the row shows under Today.
+        let due = parsed.due ?? calendar.startOfDay(for: Date())
+        let item = TaskItem(title: parsed.title, due: due, dueHasTime: parsed.dueHasTime,
                             project: parsed.project, priority: parsed.priority, labels: labels)
         lock.lock()
         tasks.append(item)
         saveLocked()
         lock.unlock()
+        orderStore.ensure(ids: [item.id])
         return item
+    }
+
+    func update(id: String, with parsed: ParsedTaskLine) {
+        mutate(id: id) {
+            $0.title = parsed.title
+            $0.due = parsed.due
+            $0.dueHasTime = parsed.dueHasTime
+            $0.project = parsed.project
+            $0.priority = parsed.priority
+        }
+    }
+
+    /// Locally removing is deleting: the row is gone for good.
+    func remove(id: String) {
+        delete(id: id)
+    }
+
+    func move(id: String, up: Bool) {
+        let groups = NotchTaskSupport.grouped(tasks: tasks, now: Date(),
+                                              calendar: calendar, orders: orderStore.current())
+        for (_, items) in groups {
+            let ids = items.map(\.id)
+            guard let index = ids.firstIndex(of: id) else { continue }
+            let neighbor = index + (up ? -1 : 1)
+            guard ids.indices.contains(neighbor),
+                  NotchTaskSupport.sameDay(items[index], items[neighbor], calendar: calendar)
+            else { return }
+            orderStore.swap(id, ids[neighbor])
+            objectWillChange.send()
+            return
+        }
     }
 
     /// Approves a task waiting on Steven locally: `state:waiting` becomes
@@ -111,6 +250,7 @@ final class LocalTaskStore: TaskStore {
         tasks.removeAll { $0.id == id }
         saveLocked()
         lock.unlock()
+        orderStore.forget(id: id)
     }
 
     /// Takes back tasks that never reached Todoist, on a disconnect.
@@ -120,6 +260,7 @@ final class LocalTaskStore: TaskStore {
         tasks.append(contentsOf: items)
         saveLocked()
         lock.unlock()
+        orderStore.ensure(ids: items.map(\.id))
     }
 
     /// Drops every task, for the one-time move into Todoist on connect.
@@ -128,6 +269,7 @@ final class LocalTaskStore: TaskStore {
         tasks.removeAll()
         saveLocked()
         lock.unlock()
+        orderStore.removeAll()
     }
 
     private func mutate(id: String, _ change: (inout TaskItem) -> Void) {
@@ -179,9 +321,12 @@ enum NotchTaskSupport {
     }
 
     /// Open tasks grouped for the page: overdue first, then today, later,
-    /// and what has no date. Each group runs earliest due first.
+    /// and what has no date. Each group runs earliest day first; inside one
+    /// day (or among the dateless) the manual order wins when set, and a
+    /// row without a position sorts after every row with one.
     static func grouped(tasks: [TaskItem], now: Date,
-                        calendar: Calendar) -> [(Group, [TaskItem])] {
+                        calendar: Calendar,
+                        orders: [String: Int] = [:]) -> [(Group, [TaskItem])] {
         let start = calendar.startOfDay(for: now)
         let end = calendar.date(byAdding: .day, value: 1, to: start)
         var overdue: [TaskItem] = []
@@ -199,13 +344,31 @@ enum NotchTaskSupport {
         }
         func ordered(_ items: [TaskItem]) -> [TaskItem] {
             items.sorted {
+                let leftDay = $0.due.map(calendar.startOfDay(for:))
+                let rightDay = $1.due.map(calendar.startOfDay(for:))
+                if leftDay != rightDay {
+                    return (leftDay ?? .distantFuture) < (rightDay ?? .distantFuture)
+                }
+                let left = orders[$0.id]
+                let right = orders[$1.id]
+                if left != right { return (left ?? .max) < (right ?? .max) }
                 if $0.due != $1.due { return ($0.due ?? .distantFuture) < ($1.due ?? .distantFuture) }
                 if $0.priority != $1.priority { return $0.priority < $1.priority }
                 return $0.createdAt < $1.createdAt
             }
         }
         return [(.overdue, ordered(overdue)), (.today, ordered(today)),
-                (.later, ordered(later)), (.noDate, noDate)].filter { !$0.1.isEmpty }
+                (.later, ordered(later)), (.noDate, ordered(noDate))].filter { !$0.1.isEmpty }
+    }
+
+    /// Two rows can swap places only on the same day, or both without a
+    /// date: across days the date decides the order.
+    static func sameDay(_ first: TaskItem, _ second: TaskItem, calendar: Calendar) -> Bool {
+        switch (first.due, second.due) {
+        case (nil, nil): return true
+        case let (left?, right?): return calendar.isDate(left, inSameDayAs: right)
+        default: return false
+        }
     }
 
     /// Open tasks waiting on Steven: owned with `state:waiting`, earliest

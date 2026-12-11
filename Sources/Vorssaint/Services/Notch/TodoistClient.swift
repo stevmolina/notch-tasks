@@ -237,6 +237,46 @@ struct TodoistClient {
         try await sendEmpty(method: "POST", path: "tasks/\(id)/reopen")
     }
 
+    /// One edit from the row menu: every field is optional except through
+    /// `clearDue`, which posts `due_string` "no date" to clear the date.
+    /// Only set fields travel, so untouched fields stay as they are.
+    struct TaskUpdate: Equatable, Codable {
+        var content: String?
+        var projectID: String?
+        var priority: Int?
+        /// `YYYY-MM-DD`, for a date with no time.
+        var dueDate: String?
+        /// RFC3339 UTC, for a date with a time.
+        var dueDatetime: String?
+        /// Clears the date; wins over `dueDate` and `dueDatetime`.
+        var clearDue: Bool = false
+    }
+
+    /// `POST /tasks/{id}` with the edited fields. Answers 200 with the
+    /// updated task.
+    func update(id: String, _ update: TaskUpdate) async throws(TodoistError) -> Task {
+        var body: [String: Any] = [:]
+        if let content = update.content { body["content"] = content }
+        if let projectID = update.projectID { body["project_id"] = projectID }
+        if let priority = update.priority { body["priority"] = priority }
+        if update.clearDue {
+            body["due_string"] = "no date"
+        } else {
+            if let dueDate = update.dueDate { body["due_date"] = dueDate }
+            if let dueDatetime = update.dueDatetime { body["due_datetime"] = dueDatetime }
+        }
+        let data = try await send(method: "POST", path: "tasks/\(id)", body: body)
+        guard let decoded = try? JSONDecoder().decode(FailableTask.self, from: data),
+              let task = decoded.task
+        else { throw TodoistError.decoding }
+        return task
+    }
+
+    /// `DELETE /tasks/{id}`. Answers 204 with no body.
+    func deleteTask(id: String) async throws(TodoistError) {
+        try await sendEmpty(method: "DELETE", path: "tasks/\(id)")
+    }
+
     /// `POST /tasks/{id}` with the full replacement labels. Approving
     /// swaps `state:waiting` for `state:done` this way. Answers 200 with
     /// the updated task.
