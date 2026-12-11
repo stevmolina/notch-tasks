@@ -239,6 +239,12 @@ final class TodoistTaskStore: TaskStore {
         }
     }
 
+    func setOrder(_ ids: [String]) {
+        let resolved = withLock { ids.map(resolvedLocked) }
+        orderStore.reorder(resolved)
+        publishItems()
+    }
+
     private func updatePayload(_ parsed: ParsedTaskLine) -> TodoistClient.TaskUpdate {
         let (content, projectID) = creationTarget(title: parsed.title, project: parsed.project)
         if parsed.due == nil {
