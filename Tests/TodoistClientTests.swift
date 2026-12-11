@@ -304,8 +304,72 @@ enum TodoistClientTests {
         // the approval note through POST /comments.
         labelsAndComments(suite)
 
-        // The token lives in the Keychain under its own service, and tests
-        // use a unique service name they delete afterwards.
+        // Editing posts only the set fields through POST /tasks/{id};
+        // clearing the date posts due_string "no date" with no due keys.
+        updateAndDelete(suite)
+        tokenKeychain(suite)
+    }
+
+    /// Editing posts only the set fields, then deleting one removes it.
+    static func updateAndDelete(_ suite: TestSuite) {
+        func post(_ update: TodoistClient.TaskUpdate) -> [String: Any]? {
+            TodoistStubURLProtocol.reset()
+            TodoistStubURLProtocol.enqueue(status: 200, json: [
+                "id": "u-1", "content": "New", "priority": 4,
+                "checked": false, "labels": [],
+            ])
+            let done = DispatchSemaphore(value: 0)
+            Task {
+                _ = try? await client().update(id: "u-1", update)
+                done.signal()
+            }
+            done.wait()
+            let body = TodoistStubURLProtocol.recorded.first?.body
+            return body.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        }
+        let dated = post(TodoistClient.TaskUpdate(content: "New", projectID: "p1",
+                                                 priority: 4, dueDate: "2026-12-04"))
+        suite.expect(dated?["content"] as? String == "New"
+                     && dated?["project_id"] as? String == "p1"
+                     && dated?["priority"] as? Int == 4
+                     && dated?["due_date"] as? String == "2026-12-04"
+                     && dated?["due_datetime"] == nil && dated?["due_string"] == nil,
+                     "an update posts the edited fields with no due_string")
+        let timed = post(TodoistClient.TaskUpdate(dueDatetime: "2026-12-04T15:30:00Z"))
+        suite.expect(timed?["due_datetime"] as? String == "2026-12-04T15:30:00Z"
+                     && timed?["due_date"] == nil && timed?["content"] == nil
+                     && timed?["priority"] == nil && timed?["project_id"] == nil,
+                     "an update posts only the set fields")
+        let cleared = post(TodoistClient.TaskUpdate(clearDue: true))
+        suite.expect(cleared?["due_string"] as? String == "no date"
+                     && cleared?["due_date"] == nil && cleared?["due_datetime"] == nil,
+                     "clearing the date posts due_string no date with no due keys")
+        let clearedDated = post(TodoistClient.TaskUpdate(dueDate: "2026-12-04", clearDue: true))
+        suite.expect(clearedDated?["due_string"] as? String == "no date"
+                     && clearedDated?["due_date"] == nil,
+                     "clearing wins over a set due date")
+
+        TodoistStubURLProtocol.reset()
+        TodoistStubURLProtocol.enqueue(status: 204)
+        let deleteDone = DispatchSemaphore(value: 0)
+        var deleteError: Error?
+        Task {
+            do {
+                try await client().deleteTask(id: "u-1")
+            } catch {
+                deleteError = error
+            }
+            deleteDone.signal()
+        }
+        deleteDone.wait()
+        let path = TodoistStubURLProtocol.recorded.map { $0.method + " " + $0.url.path }
+        suite.expect(deleteError == nil && path == ["DELETE /api/v1/tasks/u-1"],
+                     "deleting sends DELETE to the task and accepts 204")
+    }
+
+    /// The token lives in the Keychain under its own service.
+    static func tokenKeychain(_ suite: TestSuite) {
+        // Tests use a unique service name they delete afterwards.
         let service = "com.notch-tasks.todoist.tests.\(UUID().uuidString)"
         suite.expect(TodoistTokenStore.read(service: service) == nil,
                      "no token exists before the test saves one")

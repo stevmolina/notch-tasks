@@ -17,6 +17,10 @@ struct NotchTasksView: View {
     /// The task the arrow keys rest on; Return on an empty line ticks it.
     @State private var highlighted: String?
     @State private var field = NotchTaskField.Handle()
+    /// The row being edited inline; Return saves, Escape cancels.
+    @State private var editingID: String?
+    @State private var editText = ""
+    @State private var editField = NotchTaskField.Handle()
     @StateObject private var completing = CompletingTasks()
     /// Shows "Syncing…" only when a sync actually drags on past a second.
     @State private var syncingLong = false
@@ -36,7 +40,7 @@ struct NotchTasksView: View {
             HStack(spacing: 6) {
                 NotchTaskField(text: $line, placeholder: text.addPlaceholder, handle: field,
                                onSubmit: submit, onEscape: { line = ""; highlighted = nil },
-                               onMove: move)
+                               onMove: move, onOptionMove: moveHighlighted)
                     .frame(height: 24)
                 if let hint = TaskLineParser.ownerHint(for: line) {
                     Text(String(format: text.goesToFormat, locale: locale, hint))
@@ -110,6 +114,14 @@ struct NotchTasksView: View {
                     .padding(.horizontal, 6).padding(.vertical, 2)
                     .background(chipTint(token.kind).opacity(0.16), in: Capsule())
             }
+            if parsed.due == nil {
+                // A dateless line saves under Today, so the preview says so.
+                Text(text.today)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(chipTint(.date))
+                    .padding(.horizontal, 6).padding(.vertical, 2)
+                    .background(chipTint(.date).opacity(0.16), in: Capsule())
+            }
             Spacer(minLength: 0)
         }
         .accessibilityHidden(true)
@@ -137,7 +149,8 @@ struct NotchTasksView: View {
 
     /// Down and Up walk the shown tasks, from the line into the list and back.
     private func move(_ down: Bool) {
-        let ids = NotchTaskSupport.grouped(tasks: shownTasks, now: Date(), calendar: calendar)
+        let ids = NotchTaskSupport.grouped(tasks: shownTasks, now: Date(), calendar: calendar,
+                                           orders: store.manualOrder)
             .flatMap { $0.1 }.map(\.id)
         guard !ids.isEmpty else { highlighted = nil; return }
         guard let current = highlighted, let index = ids.firstIndex(of: current) else {
@@ -212,7 +225,8 @@ struct NotchTasksView: View {
     /// keys keep the highlighted row in view.
     @ViewBuilder
     private func content(now: Date) -> some View {
-        let groups = NotchTaskSupport.grouped(tasks: shownTasks, now: now, calendar: calendar)
+        let groups = NotchTaskSupport.grouped(tasks: shownTasks, now: now, calendar: calendar,
+                                              orders: store.manualOrder)
         let working = NotchTaskSupport.agentWorkingCount(tasks: store.tasks)
         let waiting = NotchTaskSupport.waiting(tasks: store.tasks)
         if groups.isEmpty && waiting.isEmpty && working == 0 {
@@ -260,7 +274,7 @@ struct NotchTasksView: View {
                             .foregroundStyle(.white.opacity(0.45))
                             .textCase(.uppercase)
                         ForEach(items) { task in
-                            row(task, now: now).id(task.id)
+                            row(task, now: now, group: items)
                         }
                     }
                 }
@@ -307,38 +321,122 @@ struct NotchTasksView: View {
         }
     }
 
-    private func row(_ task: TaskItem, now _: Date) -> some View {
+    private func row(_ task: TaskItem, now _: Date, group: [TaskItem]) -> some View {
         let done = completing.ids.contains(task.id)
-        return HStack(alignment: .top, spacing: 8) {
-            Button { toggle(task) } label: {
-                Image(systemName: done ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 15))
-                    .foregroundStyle(done ? .green : circleTint(task.priority))
-                    .padding(.top, 1)
+        let ids = group.map(\.id)
+        let position = ids.firstIndex(of: task.id)
+        return TaskRow(
+            task: task,
+            done: done,
+            isHighlighted: highlighted == task.id,
+            detail: detail(task),
+            circle: circleTint(task.priority),
+            strings: text,
+            calendar: calendar,
+            dateOptions: dateOptions(now: Date()),
+            canMoveUp: (position ?? 0) > 0,
+            canMoveDown: position.map { $0 < ids.count - 1 } ?? false,
+            isEditing: editingID == task.id,
+            editText: $editText,
+            editField: editField,
+            onToggle: { toggle(task) },
+            onEdit: { startEdit(task) },
+            onSaveEdit: saveEdit,
+            onCancelEdit: cancelEdit,
+            onPickDate: { setDate($0, for: task) },
+            onPickPriority: { setPriority($0, for: task) },
+            onMoveUp: { store.move(id: task.id, up: true) },
+            onMoveDown: { store.move(id: task.id, up: false) },
+            onDelete: { store.remove(id: task.id) }
+        )
+        .id(task.id)
+    }
+
+    /// The date choices for the row menu's date submenu, computed from now.
+    private func dateOptions(now: Date) -> [(title: String, date: Date?)] {
+        let start = calendar.startOfDay(for: now)
+        let tomorrow = calendar.date(byAdding: .day, value: 1, to: start)
+        return [(text.today, start), (text.tomorrow, tomorrow),
+                (text.rowNextWeek, nextMonday(from: now)), (text.noDate, nil)]
+    }
+
+    private func nextMonday(from now: Date) -> Date {
+        let start = calendar.startOfDay(for: now)
+        let weekday = calendar.component(.weekday, from: start)
+        let ahead = (9 - weekday) % 7
+        return calendar.date(byAdding: .day, value: ahead == 0 ? 7 : ahead, to: start) ?? start
+    }
+
+    /// Option+Up and Option+Down move the highlighted row inside its group.
+    private func moveHighlighted(_ down: Bool) {
+        guard let id = highlighted else { return }
+        store.move(id: id, up: !down)
+    }
+
+    /// Prefills the inline edit field in parser syntax: the title plus a
+    /// date word or an "in N days" offset, the `#project` and p1-p3.
+    /// A past due has no parser word, so it reads as today.
+    private func editLine(for task: TaskItem) -> String {
+        var parts = [task.title]
+        if let due = task.due {
+            let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: Date()),
+                                               to: calendar.startOfDay(for: due)).day ?? 0
+            if days <= 0 { parts.append("today") }
+            else if days == 1 { parts.append("tomorrow") }
+            else { parts.append("in \(days) days") }
+            if task.dueHasTime {
+                let comps = calendar.dateComponents([.hour, .minute], from: due)
+                parts.append(String(format: "%d:%02d", comps.hour ?? 0, comps.minute ?? 0))
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(task.title)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(task.title)
-                    .font(.system(size: 13))
-                    .foregroundStyle(.white.opacity(done ? 0.55 : 0.9))
-                    .strikethrough(done)
-                    .lineLimit(2)
-                if let detail = detail(task) {
-                    Text(detail)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.white.opacity(0.45))
-                        .lineLimit(1)
-                }
-            }
-            Spacer(minLength: 0)
         }
-        .padding(.horizontal, 6).padding(.vertical, 3)
-        .background(RoundedRectangle(cornerRadius: 7)
-            .fill(.white.opacity(highlighted == task.id ? 0.08 : 0)))
-        .padding(.horizontal, -6)
-        .opacity(done ? 0 : 1)
-        .animation(.easeOut(duration: 1.0).delay(0.5), value: done)
+        if let project = task.project, !project.isEmpty { parts.append("#" + project) }
+        if (1...3).contains(task.priority) { parts.append("p\(task.priority)") }
+        return parts.joined(separator: " ")
+    }
+
+    private func startEdit(_ task: TaskItem) {
+        editText = editLine(for: task)
+        editingID = task.id
+        DispatchQueue.main.async { editField.focus() }
+    }
+
+    private func saveEdit() {
+        guard let id = editingID else { return }
+        let parsed = TaskLineParser.parse(editText, now: Date(), calendar: calendar)
+        guard !parsed.title.isEmpty else { cancelEdit(); return }
+        store.update(id: id, with: parsed)
+        editingID = nil
+        editText = ""
+        DispatchQueue.main.async { field.focus() }
+    }
+
+    private func cancelEdit() {
+        editingID = nil
+        editText = ""
+        DispatchQueue.main.async { field.focus() }
+    }
+
+    /// Sets a row's date, keeping its time of day when it has one.
+    private func setDate(_ date: Date?, for task: TaskItem) {
+        var due = date
+        var hasTime = false
+        if let date, task.dueHasTime, let old = task.due {
+            let time = calendar.dateComponents([.hour, .minute], from: old)
+            var comps = calendar.dateComponents([.year, .month, .day], from: date)
+            comps.hour = time.hour
+            comps.minute = time.minute
+            due = calendar.date(from: comps)
+            hasTime = true
+        }
+        store.update(id: task.id, with: ParsedTaskLine(
+            title: task.title, due: due, dueHasTime: hasTime,
+            project: task.project, priority: task.priority, owner: nil, tokens: []))
+    }
+
+    private func setPriority(_ priority: Int, for task: TaskItem) {
+        store.update(id: task.id, with: ParsedTaskLine(
+            title: task.title, due: task.due, dueHasTime: task.dueHasTime,
+            project: task.project, priority: priority, owner: nil, tokens: []))
     }
 
     /// Priority shows only in the circle: red, orange and blue for p1 to p3.
@@ -396,6 +494,218 @@ struct NotchTasksView: View {
             parts.append("#" + project)
         }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+}
+
+/// One task row: a circle to finish it, the title with its detail line,
+/// and a three-dots button that appears on hover with the row menu. The
+/// button stays in the hierarchy while hidden, so assistive tools keep
+/// reaching it. While editing, the text becomes a field in parser syntax.
+private struct TaskRow: View {
+    var task: TaskItem
+    var done: Bool
+    var isHighlighted: Bool
+    var detail: String?
+    var circle: Color
+    var strings: NotchTasksStrings
+    var calendar: Calendar
+    var dateOptions: [(title: String, date: Date?)]
+    var canMoveUp: Bool
+    var canMoveDown: Bool
+    var isEditing: Bool
+    var editText: Binding<String>
+    var editField: NotchTaskField.Handle
+    var onToggle: () -> Void
+    var onEdit: () -> Void
+    var onSaveEdit: () -> Void
+    var onCancelEdit: () -> Void
+    var onPickDate: (Date?) -> Void
+    var onPickPriority: (Int) -> Void
+    var onMoveUp: () -> Void
+    var onMoveDown: () -> Void
+    var onDelete: () -> Void
+
+    @State private var hovering = false
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Button(action: onToggle) {
+                Image(systemName: done ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 15))
+                    .foregroundStyle(done ? .green : circle)
+                    .padding(.top, 1)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(task.title)
+            if isEditing {
+                NotchTaskField(text: editText, placeholder: strings.rowEdit,
+                               handle: editField,
+                               onSubmit: onSaveEdit, onEscape: onCancelEdit)
+                    .frame(height: 22)
+            } else {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(task.title)
+                        .font(.system(size: 13))
+                        .foregroundStyle(.white.opacity(done ? 0.55 : 0.9))
+                        .strikethrough(done)
+                        .lineLimit(2)
+                    if let detail {
+                        Text(detail)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.white.opacity(0.45))
+                            .lineLimit(1)
+                    }
+                }
+            }
+            Spacer(minLength: 0)
+            TaskRowMenuButton(actions: TaskRowMenuButton.Actions(
+                strings: strings, task: task, dateOptions: dateOptions,
+                canMoveUp: canMoveUp && !done, canMoveDown: canMoveDown && !done,
+                onEdit: onEdit, onPickDate: onPickDate, onPickPriority: onPickPriority,
+                onMoveUp: onMoveUp, onMoveDown: onMoveDown, onDelete: onDelete))
+                .frame(width: 20, height: 20)
+                .opacity((hovering || isHighlighted) && !isEditing ? 1 : 0)
+        }
+        .padding(.horizontal, 6).padding(.vertical, 3)
+        .background(RoundedRectangle(cornerRadius: 7)
+            .fill(.white.opacity(isHighlighted ? 0.08 : 0)))
+        .padding(.horizontal, -6)
+        .opacity(done ? 0 : 1)
+        .animation(.easeOut(duration: 1.0).delay(0.5), value: done)
+        .onHover { hovering = $0 }
+    }
+}
+
+/// The row's three-dots button: a real NSMenu pops from it, since the
+/// island's panel does not activate and a SwiftUI Menu misbehaves there.
+private struct TaskRowMenuButton: NSViewRepresentable {
+    struct Actions {
+        var strings: NotchTasksStrings
+        var task: TaskItem
+        var dateOptions: [(title: String, date: Date?)]
+        var canMoveUp: Bool
+        var canMoveDown: Bool
+        var onEdit: () -> Void
+        var onPickDate: (Date?) -> Void
+        var onPickPriority: (Int) -> Void
+        var onMoveUp: () -> Void
+        var onMoveDown: () -> Void
+        var onDelete: () -> Void
+    }
+
+    var actions: Actions
+
+    func makeNSView(context: Context) -> NSButton {
+        let button = NSButton()
+        button.bezelStyle = .inline
+        button.isBordered = false
+        button.imagePosition = .imageOnly
+        if let image = NSImage(systemSymbolName: "ellipsis", accessibilityDescription: nil) {
+            button.image = image
+        }
+        button.contentTintColor = .white.withAlphaComponent(0.6)
+        button.target = context.coordinator
+        button.action = #selector(Coordinator.show(_:))
+        return button
+    }
+
+    func updateNSView(_ button: NSButton, context: Context) {
+        context.coordinator.actions = actions
+        button.toolTip = actions.strings.rowMenu
+        button.setAccessibilityLabel(actions.strings.rowMenu)
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(actions: actions)
+    }
+
+    final class Coordinator: NSObject {
+        var actions: Actions
+
+        init(actions: Actions) {
+            self.actions = actions
+        }
+
+        @objc func show(_ sender: NSButton) {
+            let menu = NSMenu()
+            menu.addItem(item(actions.strings.rowEdit, #selector(runEdit)))
+            let dateSub = NSMenu()
+            for (index, option) in actions.dateOptions.enumerated() {
+                let sub = NSMenuItem(title: option.title, action: #selector(pickDate(_:)),
+                                     keyEquivalent: "")
+                sub.target = self
+                sub.tag = index
+                dateSub.addItem(sub)
+            }
+            let dateItem = NSMenuItem(title: actions.strings.rowDate, action: nil,
+                                      keyEquivalent: "")
+            dateItem.submenu = dateSub
+            menu.addItem(dateItem)
+            let prioritySub = NSMenu()
+            for value in 1...4 {
+                let sub = NSMenuItem(title: "P\(value)", action: #selector(pickPriority(_:)),
+                                     keyEquivalent: "")
+                sub.target = self
+                sub.tag = value
+                sub.state = (value == actions.task.priority) ? .on : .off
+                sub.image = dot(color(for: value))
+                prioritySub.addItem(sub)
+            }
+            let priorityItem = NSMenuItem(title: actions.strings.rowPriority, action: nil,
+                                          keyEquivalent: "")
+            priorityItem.submenu = prioritySub
+            menu.addItem(priorityItem)
+            menu.addItem(.separator())
+            menu.addItem(item(actions.strings.rowMoveUp, #selector(runMoveUp),
+                              enabled: actions.canMoveUp))
+            menu.addItem(item(actions.strings.rowMoveDown, #selector(runMoveDown),
+                              enabled: actions.canMoveDown))
+            menu.addItem(.separator())
+            menu.addItem(item(actions.strings.rowDelete, #selector(runDelete)))
+            guard let window = sender.window else { return }
+            let point = sender.convert(NSPoint(x: sender.bounds.width, y: -2), to: nil)
+            menu.popUp(positioning: nil, at: window.convertPoint(toScreen: point), in: nil)
+        }
+
+        private func item(_ title: String, _ action: Selector,
+                          enabled: Bool = true) -> NSMenuItem {
+            let created = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            created.target = self
+            created.isEnabled = enabled
+            return created
+        }
+
+        private func color(for priority: Int) -> NSColor {
+            switch priority {
+            case 1: return .systemRed
+            case 2: return .systemOrange
+            case 3: return .systemBlue
+            default: return .systemGray
+            }
+        }
+
+        private func dot(_ color: NSColor) -> NSImage {
+            let size = NSSize(width: 10, height: 10)
+            let image = NSImage(size: size)
+            image.lockFocus()
+            color.setFill()
+            NSBezierPath(ovalIn: NSRect(origin: .zero, size: size).insetBy(dx: 1, dy: 1)).fill()
+            image.unlockFocus()
+            return image
+        }
+
+        @objc private func runEdit(_: NSMenuItem) { actions.onEdit() }
+        @objc private func pickDate(_ sender: NSMenuItem) {
+            guard actions.dateOptions.indices.contains(sender.tag) else { return }
+            actions.onPickDate(actions.dateOptions[sender.tag].date)
+        }
+        @objc private func pickPriority(_ sender: NSMenuItem) {
+            guard (1...4).contains(sender.tag) else { return }
+            actions.onPickPriority(sender.tag)
+        }
+        @objc private func runMoveUp(_: NSMenuItem) { actions.onMoveUp() }
+        @objc private func runMoveDown(_: NSMenuItem) { actions.onMoveDown() }
+        @objc private func runDelete(_: NSMenuItem) { actions.onDelete() }
     }
 }
 
@@ -472,6 +782,7 @@ struct NotchTaskField: NSViewRepresentable {
     var onSubmit: () -> Void
     var onEscape: () -> Void
     var onMove: (Bool) -> Void = { _ in }
+    var onOptionMove: ((Bool) -> Void)? = nil
 
     final class Handle {
         weak var field: NSTextField?
@@ -508,6 +819,7 @@ struct NotchTaskField: NSViewRepresentable {
         context.coordinator.onSubmit = onSubmit
         context.coordinator.onEscape = onEscape
         context.coordinator.onMove = onMove
+        context.coordinator.onOptionMove = onOptionMove
         // While typing, the editor is the truth: a render with an older value
         // would drop a just-typed trailing space. Only a cleared line (after
         // Return or Esc) is pushed into a field that is being edited.
@@ -526,6 +838,7 @@ struct NotchTaskField: NSViewRepresentable {
         var onSubmit: () -> Void
         var onEscape: () -> Void
         var onMove: (Bool) -> Void = { _ in }
+        var onOptionMove: ((Bool) -> Void)? = nil
 
         init(text: Binding<String>, onSubmit: @escaping () -> Void, onEscape: @escaping () -> Void) {
             self.text = text
@@ -544,7 +857,13 @@ struct NotchTaskField: NSViewRepresentable {
                 return true
             }
             if selector == #selector(NSResponder.moveDown(_:)) || selector == #selector(NSResponder.moveUp(_:)) {
-                onMove(selector == #selector(NSResponder.moveDown(_:)))
+                let down = selector == #selector(NSResponder.moveDown(_:))
+                if NSApp.currentEvent?.modifierFlags.contains(.option) == true,
+                   let optionMove = onOptionMove {
+                    optionMove(down)
+                } else {
+                    onMove(down)
+                }
                 return true
             }
             if selector == #selector(NSResponder.cancelOperation(_:)) {

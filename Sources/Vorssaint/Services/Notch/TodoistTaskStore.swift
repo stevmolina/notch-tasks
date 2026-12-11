@@ -10,7 +10,7 @@ import Foundation
 /// and replay in order when the network returns. Polls merge the server
 /// list with pending work, so a just-added or just-closed task never
 /// flickers back. `delete` only hides a row locally; it never deletes on
-/// the server.
+/// the server. `remove` really deletes through the queue instead.
 final class TodoistTaskStore: TaskStore {
     enum SyncState: Equatable {
         case idle
@@ -29,6 +29,7 @@ final class TodoistTaskStore: TaskStore {
         enum Kind: String, Codable {
             case create, close, reopen
             case updateLabels, comment
+            case update, deleteTask
         }
         var kind: Kind
         /// A temporary `todoist-pending-` id for creates, a server id after.
@@ -42,6 +43,11 @@ final class TodoistTaskStore: TaskStore {
         var labels: [String]?
         /// The comment text; set for comment.
         var comment: String?
+        /// The queued edit; set for update. Optional so older files decode.
+        var update: TodoistClient.TaskUpdate?
+        /// The display title for an update op: its payload content may
+        /// fold an unmatched `#project` into the text.
+        var title: String?
     }
 
     /// The note an approval leaves on the task for the agent to read.
@@ -71,6 +77,9 @@ final class TodoistTaskStore: TaskStore {
     private let queueURL: URL?
     private let cacheURL: URL?
     private let lock = NSLock()
+    private let orderStore: TaskOrderStore
+
+    var manualOrder: [String: Int] { orderStore.current() }
 
     /// The working list, guarded by `lock`.
     private var items: [TaskItem] = []
@@ -104,8 +113,10 @@ final class TodoistTaskStore: TaskStore {
                                     token: token)
         self.queueURL = directory?.appendingPathComponent("todoist-queue.json")
         self.cacheURL = directory?.appendingPathComponent("todoist-cache.json")
+        self.orderStore = TaskOrderStore(directory: directory)
         loadQueue()
         loadCache()
+        orderStore.ensure(ids: items.map(\.id))
     }
 
     // MARK: - TaskStore
@@ -113,7 +124,9 @@ final class TodoistTaskStore: TaskStore {
     @discardableResult
     func add(_ parsed: ParsedTaskLine) -> TaskItem {
         let labels = parsed.owner.map(TaskAgentLabels.workingLabels(owner:)) ?? []
-        return insert(title: parsed.title, due: parsed.due, dueHasTime: parsed.dueHasTime,
+        // A line with no date means today: Todoist gets due_date for today.
+        let due = parsed.due ?? calendar.startOfDay(for: Date())
+        return insert(title: parsed.title, due: due, dueHasTime: parsed.dueHasTime,
                       project: parsed.project, priority: parsed.priority, labels: labels)
     }
 
@@ -154,6 +167,90 @@ final class TodoistTaskStore: TaskStore {
                kickRefresh: false)
     }
 
+    /// Rewrites a row from an edited line and queues one `update` op behind
+    /// it. A newer edit replaces the queued one, like approvals do for
+    /// labels. Clearing the date queues `due_string` "no date" and leaves
+    /// the row dateless. Temp ids are safe: the create replay rewrites
+    /// every queued id onto the server id.
+    func update(id: String, with parsed: ParsedTaskLine) {
+        // `creationTarget` takes the lock; build the payload outside it.
+        let payload = updatePayload(parsed)
+        let applied: Bool = withLock {
+            let id = resolvedLocked(id)
+            guard let index = items.firstIndex(where: { $0.id == id }) else { return false }
+            items[index].title = parsed.title
+            items[index].due = parsed.due
+            items[index].dueHasTime = parsed.dueHasTime
+            items[index].project = parsed.project
+            items[index].priority = parsed.priority
+            ops.removeAll { $0.kind == .update && $0.taskID == id }
+            ops.append(PendingOp(kind: .update, taskID: id, update: payload,
+                                 title: parsed.title))
+            saveQueueLocked()
+            return true
+        }
+        guard applied else { return }
+        publishItems()
+        publishSyncIfNeeded()
+        if autoSync {
+            Task { await self.refresh() }
+        }
+    }
+
+    /// Removes the row for good: gone locally at once, really deleted on
+    /// the server through the queue. A poll cannot bring it back, because
+    /// the server no longer lists it.
+    func remove(id: String) {
+        lock.lock()
+        let id = resolvedLocked(id)
+        items.removeAll { $0.id == id }
+        orderStore.forget(id: id)
+        if id.hasPrefix(Self.tempPrefix) {
+            ops.removeAll { $0.taskID == id }
+        } else {
+            hiddenIDs.insert(id)
+            ops.removeAll { $0.kind == .deleteTask && $0.taskID == id }
+            ops.append(PendingOp(kind: .deleteTask, taskID: id))
+        }
+        saveQueueLocked()
+        lock.unlock()
+        publishItems()
+        publishSyncIfNeeded()
+        if autoSync {
+            Task { await self.refresh() }
+        }
+    }
+
+    func move(id: String, up: Bool) {
+        let resolved = withLock { resolvedLocked(id) }
+        let orders = orderStore.current()
+        let groups = NotchTaskSupport.grouped(tasks: snapshot(), now: Date(),
+                                              calendar: calendar, orders: orders)
+        for (_, items) in groups {
+            let ids = items.map(\.id)
+            guard let index = ids.firstIndex(of: resolved) else { continue }
+            let neighbor = index + (up ? -1 : 1)
+            guard ids.indices.contains(neighbor) else { return }
+            orderStore.swap(resolved, ids[neighbor])
+            publishItems()
+            return
+        }
+    }
+
+    private func updatePayload(_ parsed: ParsedTaskLine) -> TodoistClient.TaskUpdate {
+        let (content, projectID) = creationTarget(title: parsed.title, project: parsed.project)
+        if parsed.due == nil {
+            return TodoistClient.TaskUpdate(content: content, projectID: projectID,
+                                            priority: Self.apiPriority(userPriority: parsed.priority),
+                                            clearDue: true)
+        }
+        return TodoistClient.TaskUpdate(
+            content: content, projectID: projectID,
+            priority: Self.apiPriority(userPriority: parsed.priority),
+            dueDate: Self.dayString(parsed.due, hasTime: parsed.dueHasTime, calendar: calendar),
+            dueDatetime: Self.momentString(parsed.due, hasTime: parsed.dueHasTime))
+    }
+
     @discardableResult
     private func insert(title: String, due: Date?, dueHasTime: Bool, project: String?,
                         priority: Int, labels: [String], kickRefresh: Bool = true) -> TaskItem {
@@ -171,6 +268,7 @@ final class TodoistTaskStore: TaskStore {
                              requestID: UUID().uuidString))
         saveQueueLocked()
         lock.unlock()
+        orderStore.ensure(ids: [item.id])
         publishItems()
         publishSyncIfNeeded()
         if kickRefresh && autoSync {
@@ -219,6 +317,7 @@ final class TodoistTaskStore: TaskStore {
         lock.lock()
         let id = resolvedLocked(id)
         items.removeAll { $0.id == id }
+        orderStore.forget(id: id)
         if id.hasPrefix(Self.tempPrefix) {
             ops.removeAll { $0.taskID == id }
         } else {
@@ -391,6 +490,22 @@ final class TodoistTaskStore: TaskStore {
                         }
                         saveQueueLocked()
                     }
+                case .update:
+                    guard let payload = op.update else {
+                        dropOp(matching: op)
+                        continue
+                    }
+                    _ = try await client.update(id: op.taskID, payload)
+                    withLock {
+                        ops.removeAll { $0.kind == .update && $0.taskID == op.taskID }
+                        saveQueueLocked()
+                    }
+                case .deleteTask:
+                    try await client.deleteTask(id: op.taskID)
+                    withLock {
+                        ops.removeAll { $0.kind == .deleteTask && $0.taskID == op.taskID }
+                        saveQueueLocked()
+                    }
                 }
             } catch {
                 switch error {
@@ -422,6 +537,10 @@ final class TodoistTaskStore: TaskStore {
             }
             if op.kind == .create {
                 items.removeAll { $0.id == op.taskID }
+                // Edits and deletes of a task that never landed are moot.
+                ops.removeAll {
+                    ($0.kind == .update || $0.kind == .deleteTask) && $0.taskID == op.taskID
+                }
             } else if op.kind == .close {
                 hiddenIDs.insert(op.taskID)
             }
@@ -462,11 +581,39 @@ final class TodoistTaskStore: TaskStore {
         for op in ops where op.kind == .updateLabels {
             if let labels = op.labels { pendingLabels[op.taskID] = labels }
         }
+        // Edits the server has not shown yet: the local edit wins over
+        // the stale server copy until the queue drains.
+        var pendingEdits = [String: TodoistClient.TaskUpdate]()
+        var pendingTitles = [String: String]()
+        for op in ops where op.kind == .update {
+            if let update = op.update { pendingEdits[op.taskID] = update }
+            if let title = op.title { pendingTitles[op.taskID] = title }
+        }
         var kept: [TaskItem] = []
         for item in server {
             if hiddenIDs.contains(item.id) { continue }
             if pendingClose.contains(item.id) || awaitingChecked[item.id] == true { continue }
             var row = item
+            if let edit = pendingEdits[item.id] {
+                if let title = pendingTitles[item.id] { row.title = title }
+                if edit.clearDue {
+                    row.due = nil
+                    row.dueHasTime = false
+                } else if let datetime = edit.dueDatetime,
+                          let moment = Self.parseMoment(datetime) {
+                    row.due = moment
+                    row.dueHasTime = true
+                } else if let date = edit.dueDate {
+                    row.due = Self.dayFormatter(timeZone: calendar.timeZone).date(from: date)
+                    row.dueHasTime = false
+                }
+                if let priority = edit.priority {
+                    row.priority = Self.userPriority(apiPriority: priority)
+                }
+                if let projectID = edit.projectID {
+                    row.project = projectNames[projectID] ?? row.project
+                }
+            }
             if let labels = pendingLabels[item.id] { row.labels = labels }
             if pendingReopen.contains(item.id) || awaitingChecked[item.id] == false {
                 row.completedAt = nil
@@ -498,6 +645,9 @@ final class TodoistTaskStore: TaskStore {
         }
         hiddenIDs = hiddenIDs.intersection(serverByID.keys)
         items = kept
+        // Every shown row needs a position, so new server rows land at
+        // the bottom of their group and the order survives polls.
+        orderStore.ensure(ids: kept.map(\.id))
     }
 
     // MARK: Conversion
@@ -667,6 +817,7 @@ final class TodoistTaskStore: TaskStore {
         for index in ops.indices where ops[index].taskID == tempID {
             ops[index].taskID = serverID
         }
+        orderStore.rewrite(old: tempID, new: serverID)
         if let expected = awaitingChecked.removeValue(forKey: tempID) {
             awaitingChecked[serverID] = expected
         }
@@ -695,6 +846,7 @@ final class TodoistTaskStore: TaskStore {
             awaitingChecked.removeAll()
             unconfirmedCreates.removeAll()
             resolvedTempIDs.removeAll()
+            orderStore.removeAll()
             for url in [queueURL, cacheURL].compactMap({ $0 }) {
                 try? FileManager.default.removeItem(at: url)
             }

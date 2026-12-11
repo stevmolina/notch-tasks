@@ -60,6 +60,10 @@ enum LocalTaskStoreTests {
         suite.expect(memory.tasks.count == 1,
                      "without a file the store still works in memory")
 
+        todayDefault(suite, now: now, calendar: calendar)
+        updateAndRemove(suite, now: now, calendar: calendar)
+        manualOrder(suite, now: now, calendar: calendar)
+
         let dated = [
             TaskItem(title: "late", due: calendar.date(from: DateComponents(year: 2026, month: 12, day: 1))),
             TaskItem(title: "now", due: calendar.date(from: DateComponents(year: 2026, month: 12, day: 2, hour: 15))),
@@ -76,6 +80,101 @@ enum LocalTaskStoreTests {
                      "the page groups overdue, today, later and dateless tasks in that order")
 
         agentLabels(suite, now: now)
+    }
+
+    /// A line with no date saves under today; an explicit date keeps it.
+    static func todayDefault(_ suite: TestSuite, now: Date, calendar: Calendar) {
+        let store = LocalTaskStore(fileURL: nil, calendar: calendar)
+        func parse(_ line: String) -> ParsedTaskLine {
+            TaskLineParser.parse(line, now: now, calendar: calendar)
+        }
+        let plain = store.add(parse("Buy milk"))
+        let today = calendar.startOfDay(for: Date())
+        suite.expect(plain.due == today && plain.dueHasTime == false,
+                     "a dateless line defaults to the start of today")
+        let groups = NotchTaskSupport.grouped(tasks: store.tasks, now: Date(),
+                                              calendar: calendar, orders: store.manualOrder)
+        suite.expect(groups.map(\.0) == [.today] && groups.first?.1.map(\.title) == ["Buy milk"],
+                     "a defaulted task shows under Today")
+        let dated = store.add(parse("Call Dana fri #house !"))
+        suite.expect(dated.due == calendar.date(from: DateComponents(year: 2026, month: 12, day: 4))
+                     && dated.dueHasTime == false,
+                     "an explicit date keeps its day instead of defaulting")
+    }
+
+    /// Updating rewrites a row from a parsed line, clearing the date when
+    /// the text has none; removing drops the row. Unknown ids do nothing.
+    static func updateAndRemove(_ suite: TestSuite, now: Date, calendar: Calendar) {
+        let store = LocalTaskStore(fileURL: nil, calendar: calendar)
+        func parse(_ line: String) -> ParsedTaskLine {
+            TaskLineParser.parse(line, now: now, calendar: calendar)
+        }
+        let item = store.add(parse("Buy milk"))
+        store.update(id: "missing", with: parse("Nothing"))
+        store.remove(id: "missing")
+        suite.expect(store.tasks.count == 1, "updating or removing an unknown id changes nothing")
+        store.update(id: item.id, with: parse("Call Dana fri #house p1"))
+        let edited = store.tasks.first(where: { $0.id == item.id })
+        suite.expect(edited?.title == "Call Dana"
+                     && edited?.due == calendar.date(from: DateComponents(year: 2026, month: 12, day: 4))
+                     && edited?.project == "house" && edited?.priority == 1,
+                     "updating rewrites the title, date, project and priority")
+        store.update(id: item.id, with: parse("Call Dana"))
+        suite.expect(store.tasks.first(where: { $0.id == item.id })?.due == nil,
+                     "clearing the date in the text leaves the task with no date")
+        store.remove(id: item.id)
+        suite.expect(store.tasks.isEmpty, "removing drops the row")
+    }
+
+    /// New rows land at the bottom of their group, a move swaps neighbors,
+    /// the edge is a no-op, and the order survives a relaunch.
+    static func manualOrder(_ suite: TestSuite, now: Date, calendar: Calendar) {
+        func parse(_ line: String) -> ParsedTaskLine {
+            TaskLineParser.parse(line, now: now, calendar: calendar)
+        }
+        // Manual positions sort first; rows without one sort after.
+        let first = TaskItem(title: "a")
+        let second = TaskItem(title: "b")
+        let third = TaskItem(title: "c")
+        let ordered = NotchTaskSupport.grouped(tasks: [first, second, third], now: now,
+                                               calendar: calendar,
+                                               orders: [third.id: 1, first.id: 2])
+        suite.expect(ordered.first?.1.map(\.title) == ["c", "a", "b"],
+                     "grouped sorts by manual order first, then the current rules")
+
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("com.vorssaint.tests.order-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("tasks.json")
+        let store = LocalTaskStore(fileURL: file, calendar: calendar)
+        let one = store.add(parse("First"))
+        let two = store.add(parse("Second"))
+        let three = store.add(parse("Third"))
+        func titles(_ store: LocalTaskStore) -> [String] {
+            NotchTaskSupport.grouped(tasks: store.tasks, now: now, calendar: calendar,
+                                     orders: store.manualOrder).flatMap { $0.1 }.map(\.title)
+        }
+        suite.expect(titles(store) == ["First", "Second", "Third"],
+                     "new tasks land at the bottom of their group")
+        store.move(id: two.id, up: true)
+        suite.expect(titles(store) == ["Second", "First", "Third"],
+                     "moving up swaps with the row above")
+        store.move(id: two.id, up: true)
+        suite.expect(titles(store) == ["Second", "First", "Third"],
+                     "moving past the group's edge changes nothing")
+        store.move(id: two.id, up: false)
+        suite.expect(titles(store) == ["First", "Second", "Third"],
+                     "moving down swaps back")
+        store.move(id: three.id, up: false)
+        suite.expect(titles(store) == ["First", "Second", "Third"],
+                     "moving past the group's bottom edge changes nothing")
+        store.move(id: "missing", up: true)
+        suite.expect(titles(store) == ["First", "Second", "Third"],
+                     "moving an unknown id changes nothing")
+        store.remove(id: one.id)
+        let revived = LocalTaskStore(fileURL: file, calendar: calendar)
+        suite.expect(titles(revived) == ["Second", "Third"],
+                     "the manual order survives a relaunch")
     }
 
     /// Owner and state ride on labels; the band, the count and the main

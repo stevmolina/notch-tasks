@@ -30,6 +30,21 @@ struct NotchTasksStrings {
     let waitingTitle: String
     /// Approves a waiting task, on its row.
     let approve: String
+    /// The row menu: edits the row in place.
+    let rowEdit: String
+    /// The row menu's date submenu title.
+    let rowDate: String
+    /// The row menu's next-week date choice.
+    let rowNextWeek: String
+    /// The row menu's priority submenu title.
+    let rowPriority: String
+    /// Moves a row up or down inside its group.
+    let rowMoveUp: String
+    let rowMoveDown: String
+    /// Removes a row for good.
+    let rowDelete: String
+    /// The row menu button, for tooltips and assistive tools.
+    let rowMenu: String
     /// `%1$d` is the count of tasks the agents are working on.
     let withAgentsFormat: String
     /// `%1$@` is the capitalized agent a half-typed line heads to.
@@ -61,6 +76,14 @@ extension FeatureStrings {
             moveNote: "Connecting moves this Mac’s local tasks into Todoist.",
             waitingTitle: "Waiting on you",
             approve: "Approve",
+            rowEdit: "Edit",
+            rowDate: "Date",
+            rowNextWeek: "Next week",
+            rowPriority: "Priority",
+            rowMoveUp: "Move up",
+            rowMoveDown: "Move down",
+            rowDelete: "Delete",
+            rowMenu: "More actions",
             withAgentsFormat: "%1$d with agents",
             goesToFormat: "goes to %1$@"
         )
@@ -86,6 +109,14 @@ extension FeatureStrings {
             moveNote: "Al conectar, las tareas locales de este Mac se mueven a Todoist.",
             waitingTitle: "Esperándote",
             approve: "Aprobar",
+            rowEdit: "Editar",
+            rowDate: "Fecha",
+            rowNextWeek: "Próxima semana",
+            rowPriority: "Prioridad",
+            rowMoveUp: "Subir",
+            rowMoveDown: "Bajar",
+            rowDelete: "Eliminar",
+            rowMenu: "Más acciones",
             withAgentsFormat: "%1$d con agentes",
             goesToFormat: "va a %1$@"
         )
@@ -111,6 +142,14 @@ extension FeatureStrings {
             moveNote: "Ao conectar, as tarefas locais deste Mac vão para o Todoist.",
             waitingTitle: "Aguardando você",
             approve: "Aprovar",
+            rowEdit: "Editar",
+            rowDate: "Data",
+            rowNextWeek: "Próxima semana",
+            rowPriority: "Prioridade",
+            rowMoveUp: "Subir",
+            rowMoveDown: "Descer",
+            rowDelete: "Excluir",
+            rowMenu: "Mais ações",
             withAgentsFormat: "%1$d com agentes",
             goesToFormat: "vai para %1$@"
         )
@@ -136,6 +175,14 @@ extension FeatureStrings {
             moveNote: "Beim Verbinden wandern die lokalen Aufgaben dieses Macs zu Todoist.",
             waitingTitle: "Warten auf dich",
             approve: "Freigeben",
+            rowEdit: "Bearbeiten",
+            rowDate: "Datum",
+            rowNextWeek: "Nächste Woche",
+            rowPriority: "Priorität",
+            rowMoveUp: "Nach oben",
+            rowMoveDown: "Nach unten",
+            rowDelete: "Löschen",
+            rowMenu: "Weitere Aktionen",
             withAgentsFormat: "%1$d bei Agenten",
             goesToFormat: "geht an %1$@"
         )
@@ -161,6 +208,14 @@ extension FeatureStrings {
             moveNote: "La connexion déplace les tâches locales de ce Mac vers Todoist.",
             waitingTitle: "En attente de toi",
             approve: "Approuver",
+            rowEdit: "Modifier",
+            rowDate: "Date",
+            rowNextWeek: "Semaine prochaine",
+            rowPriority: "Priorité",
+            rowMoveUp: "Monter",
+            rowMoveDown: "Descendre",
+            rowDelete: "Supprimer",
+            rowMenu: "Plus d’actions",
             withAgentsFormat: "%1$d chez les agents",
             goesToFormat: "va à %1$@"
         )
@@ -186,6 +241,14 @@ extension FeatureStrings {
             moveNote: "La connessione sposta le attività locali di questo Mac in Todoist.",
             waitingTitle: "In attesa di te",
             approve: "Approva",
+            rowEdit: "Modifica",
+            rowDate: "Data",
+            rowNextWeek: "Settimana prossima",
+            rowPriority: "Priorità",
+            rowMoveUp: "Sposta su",
+            rowMoveDown: "Sposta giù",
+            rowDelete: "Elimina",
+            rowMenu: "Altre azioni",
             withAgentsFormat: "%1$d con gli agenti",
             goesToFormat: "va a %1$@"
         )
@@ -211,6 +274,14 @@ extension FeatureStrings {
             moveNote: "Bağlanınca bu Mac üzerindeki yerel görevler Todoist içine taşınır.",
             waitingTitle: "Seni bekliyor",
             approve: "Onayla",
+            rowEdit: "Düzenle",
+            rowDate: "Tarih",
+            rowNextWeek: "Gelecek hafta",
+            rowPriority: "Öncelik",
+            rowMoveUp: "Yukarı taşı",
+            rowMoveDown: "Aşağı taşı",
+            rowDelete: "Sil",
+            rowMenu: "Diğer işlemler",
             withAgentsFormat: "%1$d aracıda",
             goesToFormat: "%1$@ adlı araca gider"
         )
@@ -236,6 +307,14 @@ extension FeatureStrings {
             moveNote: "При подключении локальные задачи этого Mac перейдут в Todoist.",
             waitingTitle: "Ждут тебя",
             approve: "Одобрить",
+            rowEdit: "Изменить",
+            rowDate: "Дата",
+            rowNextWeek: "Следующая неделя",
+            rowPriority: "Приоритет",
+            rowMoveUp: "Выше",
+            rowMoveDown: "Ниже",
+            rowDelete: "Удалить",
+            rowMenu: "Другие действия",
             withAgentsFormat: "%1$d у агентов",
             goesToFormat: "к %1$@"
         )
@@ -261,6 +340,14 @@ extension FeatureStrings {
             moveNote: "Pripojením sa presunú lokálne úlohy tohto Macu do Todoist.",
             waitingTitle: "Čakajú na teba",
             approve: "Schváliť",
+            rowEdit: "Upraviť",
+            rowDate: "Dátum",
+            rowNextWeek: "Budúci týždeň",
+            rowPriority: "Priorita",
+            rowMoveUp: "Presunúť nahor",
+            rowMoveDown: "Presunúť nadol",
+            rowDelete: "Odstrániť",
+            rowMenu: "Ďalšie akcie",
             withAgentsFormat: "%1$d u agentov",
             goesToFormat: "ide na %1$@"
         )
@@ -286,6 +373,14 @@ extension FeatureStrings {
             moveNote: "接続すると、このMacのローカルタスクはTodoistに移動します。",
             waitingTitle: "承認待ち",
             approve: "承認する",
+            rowEdit: "編集",
+            rowDate: "日付",
+            rowNextWeek: "来週",
+            rowPriority: "優先度",
+            rowMoveUp: "上へ移動",
+            rowMoveDown: "下へ移動",
+            rowDelete: "削除",
+            rowMenu: "その他の操作",
             withAgentsFormat: "エージェント作業中 %1$d件",
             goesToFormat: "%1$@へ引き継ぐ"
         )
@@ -311,6 +406,14 @@ extension FeatureStrings {
             moveNote: "연결하면 이 Mac의 로컬 작업이 Todoist로 이동합니다.",
             waitingTitle: "승인 대기 중",
             approve: "승인",
+            rowEdit: "편집",
+            rowDate: "날짜",
+            rowNextWeek: "다음 주",
+            rowPriority: "우선순위",
+            rowMoveUp: "위로 이동",
+            rowMoveDown: "아래로 이동",
+            rowDelete: "삭제",
+            rowMenu: "작업 더보기",
             withAgentsFormat: "에이전트 작업 중 %1$d개",
             goesToFormat: "%1$@에게 전달"
         )
@@ -336,6 +439,14 @@ extension FeatureStrings {
             moveNote: "Під час підключення локальні задачі цього Mac перейдуть у Todoist.",
             waitingTitle: "Чекають на тебе",
             approve: "Схвалити",
+            rowEdit: "Змінити",
+            rowDate: "Дата",
+            rowNextWeek: "Наступний тиждень",
+            rowPriority: "Пріоритет",
+            rowMoveUp: "Вгору",
+            rowMoveDown: "Вниз",
+            rowDelete: "Видалити",
+            rowMenu: "Інші дії",
             withAgentsFormat: "%1$d в агентів",
             goesToFormat: "до %1$@"
         )
@@ -361,6 +472,14 @@ extension FeatureStrings {
             moveNote: "连接后，这台 Mac 上的本地任务将移至 Todoist。",
             waitingTitle: "等你处理",
             approve: "批准",
+            rowEdit: "编辑",
+            rowDate: "日期",
+            rowNextWeek: "下周",
+            rowPriority: "优先级",
+            rowMoveUp: "上移",
+            rowMoveDown: "下移",
+            rowDelete: "删除",
+            rowMenu: "更多操作",
             withAgentsFormat: "%1$d 个在代理人处",
             goesToFormat: "转交给%1$@"
         )
@@ -386,6 +505,14 @@ extension FeatureStrings {
             moveNote: "連線後，這部 Mac 上的本機任務將移至 Todoist。",
             waitingTitle: "等你處理",
             approve: "核准",
+            rowEdit: "編輯",
+            rowDate: "日期",
+            rowNextWeek: "下週",
+            rowPriority: "優先順序",
+            rowMoveUp: "上移",
+            rowMoveDown: "下移",
+            rowDelete: "刪除",
+            rowMenu: "更多操作",
             withAgentsFormat: "%1$d 個在代理人處",
             goesToFormat: "轉交給%1$@"
         )
@@ -410,7 +537,15 @@ extension FeatureStrings {
             tokenHint: "喺 Todoist 設定 › 整合 › 開發人員搵到",
             moveNote: "連線之後，呢部 Mac 嘅本地任務會搬去 Todoist。",
             waitingTitle: "等你處理",
-            approve: "批准",
+                        approve: "批准",
+            rowEdit: "編輯",
+            rowDate: "日期",
+            rowNextWeek: "下星期",
+            rowPriority: "優先次序",
+            rowMoveUp: "上移",
+            rowMoveDown: "下移",
+            rowDelete: "刪除",
+            rowMenu: "更多動作",
             withAgentsFormat: "%1$d 個喺代理人度",
             goesToFormat: "交畀%1$@"
         )
