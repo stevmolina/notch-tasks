@@ -27,6 +27,10 @@ struct NotchTasksView: View {
     @State private var rowFrames: [String: CGRect] = [:]
     /// The row being dragged to a new place, nil otherwise.
     @State private var drag: TaskDrag?
+    /// Watches for the button coming up during a drag. SwiftUI can cancel a
+    /// drag gesture without ending it, which would leave the row lifted and
+    /// the island held open; the real mouse up always drops it.
+    @State private var mouseUpMonitor: Any?
     /// Shows "Syncing…" only when a sync actually drags on past a second.
     @State private var syncingLong = false
     private var text: NotchTasksStrings { FeatureStrings.notchTasks(l10n.language) }
@@ -299,6 +303,9 @@ struct NotchTasksView: View {
                         Text(header(group)).font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(.white.opacity(0.45))
                             .textCase(.uppercase)
+                            .offset(y: headerOffset(group, first: items.first?.id))
+                            .animation(drag == nil ? nil : .easeOut(duration: 0.15),
+                                       value: headerOffset(group, first: items.first?.id))
                         ForEach(items) { task in
                             row(task, now: now, group: items)
                         }
@@ -409,7 +416,15 @@ struct NotchTasksView: View {
         let rows = flatRows()
         guard let own = rowFrames[task.id],
               let from = rows.firstIndex(where: { $0.task.id == task.id }) else { return }
-        if drag == nil { service.holdOpenForDrag = true }
+        if drag == nil {
+            service.holdOpenForDrag = true
+            if mouseUpMonitor == nil {
+                mouseUpMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseUp) { event in
+                    DispatchQueue.main.async { dragEnded() }
+                    return event
+                }
+            }
+        }
         let translation = value.translation.height
         let center = own.midY + translation
         let others = rows.filter { $0.task.id != task.id }
@@ -433,6 +448,10 @@ struct NotchTasksView: View {
     /// Drops the row: a new day when it crossed into another, then the
     /// new order of that day.
     private func dragEnded() {
+        if let monitor = mouseUpMonitor {
+            NSEvent.removeMonitor(monitor)
+            mouseUpMonitor = nil
+        }
         guard let current = drag else { return }
         let rows = flatRows()
         if let plan = NotchTaskSupport.dropPlan(rows: rows, dragged: current.id, slot: current.slot,
@@ -461,6 +480,21 @@ struct NotchTasksView: View {
         let other = index > drag.from ? index - 1 : index
         if drag.slot > drag.from, other >= drag.from, other < drag.slot { return -drag.shift }
         if drag.slot < drag.from, other >= drag.slot, other < drag.from { return drag.shift }
+        return 0
+    }
+
+    /// How far a group's header slides during a drag: it moves with the rows
+    /// around it, so a row passing it never covers it. At the group's own
+    /// edge the side the drop lands on decides.
+    private func headerOffset(_ group: NotchTaskSupport.Group, first: String?) -> CGFloat {
+        guard let drag, let first, let index = drag.order.firstIndex(of: first) else { return 0 }
+        // The header sits just above this many of the other rows.
+        let above = index - (drag.from < index ? 1 : 0)
+        // Only a header between the row's old place and its slot moves.
+        if drag.slot > drag.from, index > drag.from,
+           above < drag.slot || (above == drag.slot && drag.group == group) { return -drag.shift }
+        if drag.slot < drag.from, index <= drag.from,
+           above > drag.slot || (above == drag.slot && drag.group != group) { return drag.shift }
         return 0
     }
 
