@@ -108,6 +108,7 @@ enum TodoistTaskStoreTests {
         staleServerCopyKeepsPendingEdit(suite)
         removeDeletesOnServer(suite)
         manualOrderSurvivesRelaunch(suite)
+        setOrderWithTempIDs(suite)
     }
 
     /// A 503 is a passing fault: the queued create stays, its row stays,
@@ -971,6 +972,25 @@ enum TodoistTaskStoreTests {
                                        directory: directory, autoSync: false)
         suite.expect(ids(revived) == ["srv-o1", "srv-o0"],
                      "the manual order survives a relaunch and the id rewrite")
+    }
+
+    /// A saved order works on rows that still carry temporary ids.
+    static func setOrderWithTempIDs(_ suite: TestSuite) {
+        TodoistStubURLProtocol.reset()
+        let (store, _) = makeStore()
+        let first = store.add(parsed("First"))
+        let second = store.add(parsed("Second"))
+        let third = store.add(parsed("Third"))
+        func titles() -> [String] {
+            NotchTaskSupport.grouped(tasks: store.tasks, now: Date(), calendar: utc,
+                                     orders: store.manualOrder).flatMap { $0.1 }.map(\.title)
+        }
+        store.setOrder([third.id, first.id, second.id])
+        suite.expect(titles() == ["Third", "First", "Second"],
+                     "setOrder reorders rows that have temporary ids")
+        store.setOrder([second.id, third.id])
+        suite.expect(titles() == ["Second", "First", "Third"],
+                     "a partial list swaps only the rows given")
     }
 
     /// A `have <agent>` line posts the stripped title with owner labels.

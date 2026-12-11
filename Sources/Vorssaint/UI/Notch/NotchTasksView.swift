@@ -22,6 +22,11 @@ struct NotchTasksView: View {
     @State private var editText = ""
     @State private var editField = NotchTaskField.Handle()
     @StateObject private var completing = CompletingTasks()
+    /// Where each row sits in the list's own space, read while none is being
+    /// dragged: a dragged row moves, so the resting layout is the reference.
+    @State private var rowFrames: [String: CGRect] = [:]
+    /// The row being dragged to a new place, nil otherwise.
+    @State private var drag: TaskDrag?
     /// Shows "Syncing…" only when a sync actually drags on past a second.
     @State private var syncingLong = false
     private var text: NotchTasksStrings { FeatureStrings.notchTasks(l10n.language) }
@@ -31,6 +36,23 @@ struct NotchTasksView: View {
     private final class CompletingTasks: ObservableObject {
         @Published var ids: Set<String> = []
     }
+
+    /// One drag in flight: the row, how far the pointer moved it, the slot and
+    /// group it would land in, and the display order when it started.
+    private struct TaskDrag {
+        var id: String
+        var translation: CGFloat
+        var slot: Int
+        var group: NotchTaskSupport.Group
+        var order: [String]
+        var from: Int
+        /// How far a row slides to open or close the gap: the dragged
+        /// row's height plus the space between rows.
+        var shift: CGFloat
+    }
+
+    private static let listSpace = "taskList"
+    private static let rowSpacing: CGFloat = 5
 
     private var calendar: Calendar { .current }
     private var locale: Locale { l10n.language.formattingLocale() }
@@ -251,6 +273,10 @@ struct NotchTasksView: View {
                     // inside the scroll area's clip.
                     .padding(.horizontal, 6)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .coordinateSpace(name: Self.listSpace)
+                    .onPreferenceChange(TaskRowFrames.self) { frames in
+                        if drag == nil { rowFrames = frames }
+                    }
                 }
                 .scrollIndicators(.automatic)
                 .padding(.horizontal, -6)
@@ -269,7 +295,7 @@ struct NotchTasksView: View {
         if !groups.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(groups, id: \.0) { group, items in
-                    VStack(alignment: .leading, spacing: 5) {
+                    VStack(alignment: .leading, spacing: Self.rowSpacing) {
                         Text(header(group)).font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(.white.opacity(0.45))
                             .textCase(.uppercase)
@@ -277,6 +303,8 @@ struct NotchTasksView: View {
                             row(task, now: now, group: items)
                         }
                     }
+                    // A lifted row passes over the groups that follow it.
+                    .zIndex(items.contains { $0.id == drag?.id } ? 1 : 0)
                 }
             }
         }
@@ -339,6 +367,8 @@ struct NotchTasksView: View {
             canMoveDown: position.map { $0 < ids.count - 1
                 && NotchTaskSupport.sameDay(group[$0 + 1], task, calendar: calendar) } ?? false,
             isEditing: editingID == task.id,
+            lifted: drag?.id == task.id,
+            dragEnabled: !done && editingID != task.id,
             editText: $editText,
             editField: editField,
             onToggle: { toggle(task) },
@@ -349,9 +379,89 @@ struct NotchTasksView: View {
             onPickPriority: { setPriority($0, for: task) },
             onMoveUp: { store.move(id: task.id, up: true) },
             onMoveDown: { store.move(id: task.id, up: false) },
-            onDelete: { store.remove(id: task.id) }
+            onDelete: { store.remove(id: task.id) },
+            onDragChanged: { dragChanged(task, $0) },
+            onDragEnded: { dragEnded() }
         )
+        .background(GeometryReader { proxy in
+            Color.clear.preference(key: TaskRowFrames.self,
+                                   value: [task.id: proxy.frame(in: .named(Self.listSpace))])
+        })
+        .offset(y: yOffset(task.id))
+        // The lifted row tracks the pointer with no easing; the others
+        // slide while a drag is on, and snap back with no motion after it.
+        .animation(drag?.id == task.id || drag == nil ? nil : .easeOut(duration: 0.15),
+                   value: yOffset(task.id))
+        .zIndex(drag?.id == task.id ? 1 : 0)
         .id(task.id)
+    }
+
+    /// The open rows in display order, each with its group.
+    private func flatRows() -> [(group: NotchTaskSupport.Group, task: TaskItem)] {
+        NotchTaskSupport.grouped(tasks: shownTasks, now: Date(), calendar: calendar,
+                                 orders: store.manualOrder)
+            .flatMap { group, items in items.map { (group: group, task: $0) } }
+    }
+
+    /// Follows the pointer: moves the row, then finds the slot it would
+    /// take from the other rows' midpoints.
+    private func dragChanged(_ task: TaskItem, _ value: DragGesture.Value) {
+        let rows = flatRows()
+        guard let own = rowFrames[task.id],
+              let from = rows.firstIndex(where: { $0.task.id == task.id }) else { return }
+        if drag == nil { service.holdOpenForDrag = true }
+        let translation = value.translation.height
+        let center = own.midY + translation
+        let others = rows.filter { $0.task.id != task.id }
+            .compactMap { row in rowFrames[row.task.id].map { (group: row.group, frame: $0) } }
+        let slot = others.filter { $0.frame.midY < center }.count
+        var group = others.first?.group ?? rows[from].group
+        if slot > 0, slot < others.count {
+            let above = others[slot - 1]
+            let below = others[slot]
+            // Between two groups the pointer's side of the gap decides.
+            let boundary = (above.frame.maxY + below.frame.minY) / 2
+            group = above.group == below.group || center < boundary ? above.group : below.group
+        } else if slot > 0 {
+            group = others[slot - 1].group
+        }
+        drag = TaskDrag(id: task.id, translation: translation, slot: slot, group: group,
+                        order: rows.map(\.task.id), from: from,
+                        shift: own.height + Self.rowSpacing)
+    }
+
+    /// Drops the row: a new day when it crossed into another, then the
+    /// new order of that day.
+    private func dragEnded() {
+        guard let current = drag else { return }
+        let rows = flatRows()
+        if let plan = NotchTaskSupport.dropPlan(rows: rows, dragged: current.id, slot: current.slot,
+                                                group: current.group, now: Date(), calendar: calendar),
+           let task = store.tasks.first(where: { $0.id == current.id }) {
+            if plan.changesDay {
+                let due = NotchTaskSupport.moved(task, toDay: plan.day, calendar: calendar)
+                store.update(id: task.id, with: ParsedTaskLine(
+                    title: task.title, due: due.due, dueHasTime: due.hasTime,
+                    project: task.project, priority: task.priority, owner: nil, tokens: []))
+            }
+            store.setOrder(plan.ids)
+        }
+        drag = nil
+        service.holdOpenForDrag = false
+        // The pointer may have been let go outside the island.
+        service.hover(false)
+    }
+
+    /// How far a row sits from its resting place: the lifted one follows the
+    /// pointer, the rows it passes slide a row's height out of its way.
+    private func yOffset(_ id: String) -> CGFloat {
+        guard let drag else { return 0 }
+        if id == drag.id { return drag.translation }
+        guard let index = drag.order.firstIndex(of: id) else { return 0 }
+        let other = index > drag.from ? index - 1 : index
+        if drag.slot > drag.from, other >= drag.from, other < drag.slot { return -drag.shift }
+        if drag.slot < drag.from, other >= drag.slot, other < drag.from { return drag.shift }
+        return 0
     }
 
     /// The date choices for the row menu's date submenu, computed from now.
@@ -420,18 +530,9 @@ struct NotchTasksView: View {
 
     /// Sets a row's date, keeping its time of day when it has one.
     private func setDate(_ date: Date?, for task: TaskItem) {
-        var due = date
-        var hasTime = false
-        if let date, task.dueHasTime, let old = task.due {
-            let time = calendar.dateComponents([.hour, .minute], from: old)
-            var comps = calendar.dateComponents([.year, .month, .day], from: date)
-            comps.hour = time.hour
-            comps.minute = time.minute
-            due = calendar.date(from: comps)
-            hasTime = true
-        }
+        let moved = NotchTaskSupport.moved(task, toDay: date, calendar: calendar)
         store.update(id: task.id, with: ParsedTaskLine(
-            title: task.title, due: due, dueHasTime: hasTime,
+            title: task.title, due: moved.due, dueHasTime: moved.hasTime,
             project: task.project, priority: task.priority, owner: nil, tokens: []))
     }
 
@@ -515,6 +616,8 @@ private struct TaskRow: View {
     var canMoveUp: Bool
     var canMoveDown: Bool
     var isEditing: Bool
+    var lifted: Bool
+    var dragEnabled: Bool
     var editText: Binding<String>
     var editField: NotchTaskField.Handle
     var onToggle: () -> Void
@@ -526,6 +629,8 @@ private struct TaskRow: View {
     var onMoveUp: () -> Void
     var onMoveDown: () -> Void
     var onDelete: () -> Void
+    var onDragChanged: (DragGesture.Value) -> Void
+    var onDragEnded: () -> Void
 
     @State private var hovering = false
 
@@ -539,6 +644,7 @@ private struct TaskRow: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(task.title)
+            HStack(alignment: .top, spacing: 8) {
             if isEditing {
                 NotchTaskField(text: editText, placeholder: strings.rowEdit,
                                handle: editField,
@@ -561,6 +667,15 @@ private struct TaskRow: View {
                 }
             }
             Spacer(minLength: 0)
+            }
+            // Dragging starts on the text, not on the circle or the menu
+            // button, so their clicks stay theirs. It needs a few points of
+            // travel, so a plain click never counts as a drag.
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 4, coordinateSpace: .named("taskList"))
+                .onChanged(onDragChanged)
+                .onEnded { _ in onDragEnded() },
+                     including: dragEnabled ? .all : .none)
             TaskRowMenuButton(actions: TaskRowMenuButton.Actions(
                 strings: strings, task: task, dateOptions: dateOptions,
                 canMoveUp: canMoveUp && !done, canMoveDown: canMoveDown && !done,
@@ -571,11 +686,23 @@ private struct TaskRow: View {
         }
         .padding(.horizontal, 6).padding(.vertical, 3)
         .background(RoundedRectangle(cornerRadius: 7)
-            .fill(.white.opacity(isHighlighted ? 0.08 : 0)))
+            .fill(.white.opacity(lifted ? 0.16 : isHighlighted ? 0.08 : 0)))
         .padding(.horizontal, -6)
+        .scaleEffect(lifted ? 1.02 : 1)
+        .shadow(color: .black.opacity(lifted ? 0.45 : 0), radius: 6, y: 2)
+        .animation(.easeOut(duration: 0.12), value: lifted)
         .opacity(done ? 0 : 1)
         .animation(.easeOut(duration: 1.0).delay(0.5), value: done)
         .background(RowHoverTracker { hovering = $0 })
+    }
+}
+
+/// Each row's frame in the list's space, for finding where a drag lands.
+private struct TaskRowFrames: PreferenceKey {
+    static var defaultValue: [String: CGRect] = [:]
+
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue()) { $1 }
     }
 }
 

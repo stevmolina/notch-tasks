@@ -257,8 +257,11 @@ final class NotchService: ObservableObject {
     /// A screenshot preview stays when the pointer leaves or another app
     /// activates. It leaves on its own timer or on a click elsewhere.
     private var keepsWorkingSurface: Bool { keepsSurfaceOnClick || showsCapturePreview }
+    /// A Tasks row being dragged keeps the island open while the pointer
+    /// strays past its edge. The view sets it for the drag.
+    var holdOpenForDrag = false
     private var keepsSurfaceOnClick: Bool {
-        pinned || trackingMenu || NSApp.modalWindow != nil || panel?.attachedSheet != nil
+        holdOpenForDrag || pinned || trackingMenu || NSApp.modalWindow != nil || panel?.attachedSheet != nil
             || NotchLyricsService.shared.isImporting
             // Like the lyrics chooser, these panels stand beside the island
             // instead of hanging from it; a click in them is not a click away.

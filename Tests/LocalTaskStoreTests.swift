@@ -63,6 +63,8 @@ enum LocalTaskStoreTests {
         todayDefault(suite, now: now, calendar: calendar)
         updateAndRemove(suite, now: now, calendar: calendar)
         manualOrder(suite, now: now, calendar: calendar)
+        setOrder(suite, now: now, calendar: calendar)
+        dropPlans(suite, now: now, calendar: calendar)
 
         let dated = [
             TaskItem(title: "late", due: calendar.date(from: DateComponents(year: 2026, month: 12, day: 1))),
@@ -188,6 +190,93 @@ enum LocalTaskStoreTests {
         let revived = LocalTaskStore(fileURL: file, calendar: calendar)
         suite.expect(titles(revived) == ["Second", "Third"],
                      "the manual order survives a relaunch")
+    }
+
+    /// A saved order puts the rows in that sequence, keeps other rows where
+    /// they were, and survives a relaunch.
+    static func setOrder(_ suite: TestSuite, now: Date, calendar: Calendar) {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("com.vorssaint.tests.setorder-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("tasks.json")
+        let store = LocalTaskStore(fileURL: file, calendar: calendar)
+        func parse(_ line: String) -> ParsedTaskLine {
+            TaskLineParser.parse(line, now: now, calendar: calendar)
+        }
+        let one = store.add(parse("One"))
+        let two = store.add(parse("Two"))
+        let three = store.add(parse("Three"))
+        let four = store.add(parse("Four"))
+        func titles(_ store: LocalTaskStore) -> [String] {
+            NotchTaskSupport.grouped(tasks: store.tasks, now: now, calendar: calendar,
+                                     orders: store.manualOrder).flatMap { $0.1 }.map(\.title)
+        }
+        store.setOrder([three.id, one.id, two.id])
+        suite.expect(titles(store) == ["Three", "One", "Two", "Four"],
+                     "setOrder reorders the rows given and leaves the rest after them")
+        store.setOrder([four.id, three.id])
+        suite.expect(titles(store) == ["Four", "One", "Two", "Three"],
+                     "two rows swap into each other's positions")
+        store.setOrder([])
+        store.setOrder([one.id, one.id])
+        suite.expect(titles(store) == ["Four", "One", "Two", "Three"],
+                     "an empty or repeated list changes nothing")
+        let revived = LocalTaskStore(fileURL: file, calendar: calendar)
+        suite.expect(titles(revived) == ["Four", "One", "Two", "Three"],
+                     "the saved order survives a relaunch")
+    }
+
+    /// Where a dropped row lands: its day, and its day's new sequence.
+    static func dropPlans(_ suite: TestSuite, now: Date, calendar: Calendar) {
+        let start = calendar.startOfDay(for: now)
+        func day(_ offset: Int) -> Date { calendar.date(byAdding: .day, value: offset, to: start)! }
+        let late = TaskItem(id: "late", title: "late", due: day(-2))
+        let todayA = TaskItem(id: "a", title: "a", due: start)
+        let todayB = TaskItem(id: "b", title: "b", due: calendar.date(byAdding: .hour, value: 15, to: start),
+                              dueHasTime: true)
+        let laterX = TaskItem(id: "x", title: "x", due: day(3))
+        let laterY = TaskItem(id: "y", title: "y", due: day(3))
+        let laterZ = TaskItem(id: "z", title: "z", due: day(6))
+        let loose = TaskItem(id: "n", title: "n")
+        let rows: [(group: NotchTaskSupport.Group, task: TaskItem)] = [
+            (.overdue, late), (.today, todayA), (.today, todayB),
+            (.later, laterX), (.later, laterY), (.later, laterZ), (.noDate, loose)]
+        func plan(_ id: String, slot: Int, _ group: NotchTaskSupport.Group) -> NotchTaskSupport.DropPlan? {
+            NotchTaskSupport.dropPlan(rows: rows, dragged: id, slot: slot, group: group,
+                                      now: now, calendar: calendar)
+        }
+
+        let same = plan("b", slot: 1, .today)
+        suite.expect(same?.ids == ["b", "a"] && same?.changesDay == false && same?.day == start,
+                     "a drop inside its own day only reorders")
+        let toToday = plan("y", slot: 3, .today)
+        suite.expect(toToday?.day == start && toToday?.changesDay == true
+                     && toToday?.ids == ["a", "b", "y"],
+                     "a Later row dropped into Today takes today and lands last")
+        let toNoDate = plan("a", slot: 6, .noDate)
+        suite.expect(toNoDate?.day == nil && toNoDate?.changesDay == true
+                     && toNoDate?.ids == ["n", "a"],
+                     "a drop into No date clears the day")
+        let between = plan("late", slot: 3, .later)
+        suite.expect(between?.day == day(3) && between?.ids == ["x", "late", "y"],
+                     "between two rows of a Later day it takes that day")
+        let afterLast = plan("a", slot: 5, .later)
+        suite.expect(afterLast?.day == day(6) && afterLast?.ids == ["z", "a"],
+                     "below the last Later row it takes that row's day")
+        let underHeader = plan("a", slot: 2, .later)
+        suite.expect(underHeader?.day == day(3) && underHeader?.ids == ["a", "x", "y"],
+                     "right under the Later header it takes the row below's day")
+        let toOverdue = plan("a", slot: 0, .overdue)
+        suite.expect(toOverdue?.day == day(-2) && toOverdue?.ids == ["a", "late"],
+                     "into Overdue it takes the overdue row's day")
+        suite.expect(plan("missing", slot: 0, .today) == nil, "an unknown row has no plan")
+
+        let moved = NotchTaskSupport.moved(todayB, toDay: day(2), calendar: calendar)
+        suite.expect(moved.hasTime && calendar.component(.hour, from: moved.due!) == 15
+                     && calendar.startOfDay(for: moved.due!) == day(2),
+                     "moving a timed row keeps its time of day")
+        suite.expect(NotchTaskSupport.moved(todayB, toDay: nil, calendar: calendar).due == nil,
+                     "moving to no day clears the date")
     }
 
     /// Owner and state ride on labels; the band, the count and the main

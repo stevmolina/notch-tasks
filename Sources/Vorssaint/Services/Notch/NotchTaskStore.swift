@@ -59,6 +59,10 @@ protocol TaskStore: AnyObject, ObservableObject {
     /// Moves a row one step up or down inside its group. A no-op at the
     /// group's edge.
     func move(id: String, up: Bool)
+    /// Saves a new manual order for these rows, first to last: they take the
+    /// positions they already held, in the new sequence. Rows without a
+    /// position get one first.
+    func setOrder(_ ids: [String])
 }
 
 /// Manual positions for the move commands, as a small id to order map
@@ -102,6 +106,19 @@ final class TaskOrderStore {
         if let a = order[first], let b = order[second] {
             order[first] = b
             order[second] = a
+            saveLocked()
+        }
+        lock.unlock()
+    }
+
+    /// Gives these rows the positions they already hold as a set, in the
+    /// sequence given. Rows without a position get one first.
+    func reorder(_ ids: [String]) {
+        ensure(ids: ids)
+        lock.lock()
+        let slots = ids.compactMap { order[$0] }.sorted()
+        if slots.count == ids.count, Set(ids).count == ids.count {
+            for (id, slot) in zip(ids, slots) { order[id] = slot }
             saveLocked()
         }
         lock.unlock()
@@ -227,6 +244,11 @@ final class LocalTaskStore: TaskStore {
             objectWillChange.send()
             return
         }
+    }
+
+    func setOrder(_ ids: [String]) {
+        orderStore.reorder(ids)
+        objectWillChange.send()
     }
 
     /// Approves a task waiting on Steven locally: `state:waiting` becomes
@@ -369,6 +391,55 @@ enum NotchTaskSupport {
         case let (left?, right?): return calendar.isDate(left, inSameDayAs: right)
         default: return false
         }
+    }
+
+    /// Where a dropped row lands: the day it takes (start of day, nil for no
+    /// date), whether that differs from its own, and the ids of that day's
+    /// rows in their new sequence, ready for `setOrder`.
+    struct DropPlan: Equatable {
+        var day: Date?
+        var changesDay: Bool
+        var ids: [String]
+    }
+
+    /// The plan for dropping `dragged` into `group` at `slot`, where the slot
+    /// counts the rows left once the dragged one is lifted out (0 is before
+    /// the first). Today takes today and No date takes no day; Overdue and
+    /// Later take the day of the row just above the slot in that group, else
+    /// the row just below. Nil when the row is not in the list.
+    static func dropPlan(rows: [(group: Group, task: TaskItem)], dragged: String, slot: Int,
+                         group: Group, now: Date, calendar: Calendar) -> DropPlan? {
+        guard let source = rows.first(where: { $0.task.id == dragged })?.task else { return nil }
+        let others = rows.filter { $0.task.id != dragged }
+        let at = min(max(slot, 0), others.count)
+        func day(_ task: TaskItem) -> Date? { task.due.map(calendar.startOfDay(for:)) }
+        let target: Date?
+        switch group {
+        case .today: target = calendar.startOfDay(for: now)
+        case .noDate: target = nil
+        case .overdue, .later:
+            if at > 0, others[at - 1].group == group { target = day(others[at - 1].task) }
+            else if at < others.count, others[at].group == group { target = day(others[at].task) }
+            else { target = day(source) }
+        }
+        let sameDay = others.enumerated().filter { day($0.element.task) == target }
+        let before = sameDay.filter { $0.offset < at }.count
+        var ids = sameDay.map { $0.element.task.id }
+        ids.insert(dragged, at: before)
+        return DropPlan(day: target, changesDay: day(source) != target, ids: ids)
+    }
+
+    /// A task's due when it moves to another day: the time of day stays when
+    /// it had one. A nil day clears the date.
+    static func moved(_ task: TaskItem, toDay day: Date?, calendar: Calendar)
+        -> (due: Date?, hasTime: Bool) {
+        guard let day else { return (nil, false) }
+        guard task.dueHasTime, let old = task.due else { return (day, false) }
+        let time = calendar.dateComponents([.hour, .minute], from: old)
+        var comps = calendar.dateComponents([.year, .month, .day], from: day)
+        comps.hour = time.hour
+        comps.minute = time.minute
+        return (calendar.date(from: comps), true)
     }
 
     /// Open tasks waiting on Steven: owned with `state:waiting`, earliest
